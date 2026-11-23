@@ -370,32 +370,33 @@ textarea.pm-input {
 .pm-badge-gray   { background: #f8fafc; color: #475569; box-shadow: inset 0 0 0 1px rgba(71,85,105,0.14); }
 .pm-badge-pink   { background: #fdf2f8; color: #be185d; box-shadow: inset 0 0 0 1px rgba(190,24,93,0.18); }
 
-/* ─── Responsive Safety Net (최대화한 모니터 너비에 맞춰 좌우 스크롤 없이 맞춤) ─── */
+/* ─── Responsive Safety Net ─── */
 img { max-width: 100%; height: auto; }
 
-main {
-  max-width: 100%;
-}
+main { max-width: 100%; }
 
-main table,
-.pm-table {
-  width: 100%;
-  max-width: 100% !important;
-  min-width: 0 !important;
-  table-layout: fixed;
+/* 상품관리 표: 칸을 눌러 겹치지 않고, 상태·LOCA·재고 숫자는 한 줄을 유지 */
+.pm-products-table {
+  width: max-content;
+  min-width: 100%;
+  table-layout: auto;
 }
-
-main th,
-main td,
-.pm-table th,
-.pm-table td {
-  min-width: 0 !important;
-  white-space: normal;
-  overflow-wrap: anywhere;
+.pm-products-table th,
+.pm-products-table td {
+  overflow-wrap: normal;
+  word-break: keep-all;
+}
+.pm-products-table .pm-stock-cell {
+  overflow: hidden;
+}
+.pm-products-table .pm-status-cell,
+.pm-products-table .pm-status-cell button,
+.pm-products-table .pm-loca-cell {
+  white-space: nowrap;
 }
 
 /* ─── Table ──────────────────────────────────────────────────── */
-.pm-table-wrap { overflow-x: hidden; max-width: 100%; }
+.pm-table-wrap { overflow-x: visible; max-width: 100%; }
 
 .pm-table {
   width: 100%;

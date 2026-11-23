@@ -37,9 +37,13 @@ export function LayoutShell({ children }: { children: React.ReactNode }) {
       const main = document.querySelector('main') as HTMLElement | null
       if (!main) return
       main.style.zoom = '1'
-      const overflow = main.scrollWidth - main.clientWidth
-      if (overflow > 8) {
-        const z = Math.max(0.72, main.clientWidth / main.scrollWidth)
+      let contentW = main.scrollWidth
+      main.querySelectorAll('table').forEach(t => {
+        contentW = Math.max(contentW, (t as HTMLElement).scrollWidth)
+      })
+      const avail = main.clientWidth
+      if (contentW - avail > 8) {
+        const z = Math.max(0.55, avail / contentW)
         main.style.zoom = String(Math.round(z * 1000) / 1000)
       }
     }
@@ -62,7 +66,9 @@ export function LayoutShell({ children }: { children: React.ReactNode }) {
         .catch(() => {})
     }
     const tFit = window.setTimeout(fit, 50)
+    const tFit2 = window.setTimeout(fit, 400)
     window.addEventListener('resize', fit)
+    window.addEventListener('pm_layout_fit', fit)
     const tProd = window.setInterval(pullProducts, 12000)
     void (async () => {
       await runMallDisplayNameMigration()
@@ -70,10 +76,12 @@ export function LayoutShell({ children }: { children: React.ReactNode }) {
     })()
     return () => {
       window.clearTimeout(tFit)
+      window.clearTimeout(tFit2)
       window.removeEventListener('resize', fit)
+      window.removeEventListener('pm_layout_fit', fit)
       window.clearInterval(tProd)
     }
-  }, [pathname])
+  }, [pathname, collapsed])
 
   // 로그인/회원가입 페이지: 사이드바 없이 렌더링
   if (noLayout) return <>{children}</>

@@ -1139,6 +1139,13 @@ export default function ProductsPage() {
   const [editForm, setEditForm] = useState<EditFormState | null>(null)
   const [specialNotes, setSpecialNotes] = useState<Record<string, SpecialNote>>({})
   useEffect(() => { setSpecialNotes(loadSpecialNotes()) }, [])
+  useEffect(() => {
+    if (loading) return
+    const t = window.setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('pm_layout_fit'))
+    }, 60)
+    return () => window.clearTimeout(t)
+  }, [loading, page, activeTab, statusFilter])
 
   /* ── 판매중만: 모든 옵션 재고=0 이면 자동 품절
       판매예정·전송준비·품절·삭제예정은 재고와 무관하게 절대 자동 변경하지 않음 (직접 상태 수정만 허용) ── */
@@ -2680,20 +2687,20 @@ export default function ProductsPage() {
       {/* ── 테이블 ── */}
       {<div className="pm-card overflow-hidden">
         <div className="pm-table-wrap">
-          <table className="pm-table" style={{ width: '100%' }}>
+          <table className="pm-table pm-products-table">
             <thead>
               <tr>
                 <th style={{ width:36 }}><input type="checkbox"/></th>
                 <th style={{ width:90 }}>상품코드</th>
                 <th style={{ minWidth:150 }}>상품명</th>
-                <th style={{ minWidth:420 }}>옵션명 / 바코드 / 재고</th>
-                <th style={{ width:90, textAlign:'center' }}>LOCA</th>
+                <th style={{ minWidth:500 }}>옵션명 / 바코드 / 재고</th>
+                <th className="pm-loca-cell" style={{ width:96, minWidth:96, textAlign:'center' }}>LOCA</th>
                 <th style={{ width:110, textAlign:'right' }}>원가</th>
-                <th style={{ minWidth:160 }}>쇼핑몰판매가</th>
+                <th style={{ minWidth:148 }}>쇼핑몰판매가</th>
                 <th style={{ minWidth:120 }}>쇼핑몰 등록현황</th>
-                <th style={{ width:100, textAlign:'center' }}>상태</th>
+                <th className="pm-status-cell" style={{ width:108, minWidth:108, textAlign:'center' }}>상태</th>
                 <th style={{ width:100 }}>구매처</th>
-                <th style={{ width:132, textAlign:'center' }}>관리</th>
+                <th style={{ width:120, textAlign:'center' }}>관리</th>
               </tr>
             </thead>
             <tbody>
@@ -2783,11 +2790,11 @@ export default function ProductsPage() {
                     </td>
 
                     {/* 옵션명/바코드/재고 세분화 */}
-                    <td style={{ padding:'8px 10px 8px 12px' }}>
+                    <td className="pm-stock-cell" style={{ padding:'8px 10px 8px 12px', minWidth:500 }}>
                       {/* 헤더 행 */}
-                      <div style={{ display:'grid', gridTemplateColumns:'28px 74px 1fr 36px 36px 38px 36px 40px 36px 36px', gap:'0 6px', paddingBottom:4, marginBottom:2, borderBottom:'1px solid #f1f5f9' }}>
+                      <div style={{ display:'grid', width:'100%', minWidth:0, gridTemplateColumns:'28px 74px minmax(0,1fr) 34px 34px 36px 34px 36px 30px 32px', gap:'0 4px', paddingBottom:4, marginBottom:2, borderBottom:'1px solid #f1f5f9' }}>
                         {['', '옵션명', '바코드', '발주', '입고', '미입고', '판매', '현재고', '불량', ''].map((h, hi) => (
-                          <span key={hi} style={{ fontSize:9.5, fontWeight:800, color: h==='불량'?'#fca5a5':'#cbd5e1', textTransform:'uppercase', letterSpacing:'0.04em', textAlign: hi >= 3 ? 'right' : 'left' }}>{h}</span>
+                          <span key={hi} style={{ fontSize:9.5, fontWeight:800, color: h==='불량'?'#fca5a5':'#cbd5e1', textTransform:'uppercase', letterSpacing:'0.04em', textAlign: hi >= 3 ? 'right' : 'left', whiteSpace:'nowrap' }}>{h}</span>
                         ))}
                       </div>
                       {p.options.map((opt, i) => {
@@ -2799,7 +2806,7 @@ export default function ProductsPage() {
                         const optZero     = curStock === 0
                         return (
                           <div key={i} style={{
-                            display:'grid', gridTemplateColumns:'28px 74px 1fr 36px 36px 38px 36px 40px 36px 36px', gap:'0 6px',
+                            display:'grid', width:'100%', minWidth:0, gridTemplateColumns:'28px 74px minmax(0,1fr) 34px 34px 36px 34px 36px 30px 32px', gap:'0 4px',
                             padding:'5px 0',
                             borderBottom: i < p.options.length-1 ? '1px solid rgba(15,23,42,0.04)' : 'none',
                             alignItems:'center',
@@ -2848,7 +2855,7 @@ export default function ProductsPage() {
                     </td>
 
                     {/* LOCA */}
-                    <td style={{ paddingTop:14, textAlign:'center' }}>
+                    <td className="pm-loca-cell" style={{ paddingTop:14, textAlign:'center', whiteSpace:'nowrap' }}>
                       {p.loca
                         ? <span style={{ fontFamily:'monospace', fontSize:12, fontWeight:800, color:'#334155', background:'#f1f5f9', padding:'3px 8px', borderRadius:6, letterSpacing:'0.04em' }}>{p.loca}</span>
                         : <span style={{ color:'#cbd5e1', fontSize:12 }}>-</span>
@@ -3018,7 +3025,7 @@ export default function ProductsPage() {
                     </td>
 
                     {/* 상태 — 클릭하면 인라인 드롭다운으로 변경 */}
-                    <td style={{ paddingTop:12, textAlign:'center' }}>
+                    <td className="pm-status-cell" style={{ paddingTop:12, textAlign:'center', whiteSpace:'nowrap' }}>
                       {editStatusId === p.id ? (
                         <select
                           value={p.status}
@@ -3032,7 +3039,7 @@ export default function ProductsPage() {
                       ) : (
                         <button onClick={() => setEditStatusId(p.id)}
                           title="클릭하여 상태 변경"
-                          style={{ display:'inline-flex', alignItems:'center', gap:4, fontSize:11, fontWeight:800, background:st.bg, color:st.color, padding:'4px 10px', borderRadius:99, border:'none', cursor:'pointer', transition:'opacity 150ms' }}
+                          style={{ display:'inline-flex', alignItems:'center', gap:4, fontSize:11, fontWeight:800, background:st.bg, color:st.color, padding:'4px 10px', borderRadius:99, border:'none', cursor:'pointer', transition:'opacity 150ms', whiteSpace:'nowrap', flexShrink:0 }}
                           onMouseEnter={e => (e.currentTarget.style.opacity='0.75')}
                           onMouseLeave={e => (e.currentTarget.style.opacity='1')}
                         >
