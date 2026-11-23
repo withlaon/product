@@ -1,6 +1,7 @@
 import { broadcastDashboardRefresh } from './dashboard-sync'
 import { canonicalMallDisplayName } from './mall-display-names'
 import { evacuateOrderRegRawSync, idbGet, idbSet, writeLocalOrders } from './local-quota'
+import { scheduleLivePush } from './live-sync'
 
 /* ─── 출고내역 타입 ─────────────────────────────────────── */
 export interface ShippedOrder extends Omit<Order, 'status'> {
@@ -323,6 +324,15 @@ if (typeof window !== 'undefined') {
   void ensureOrdersHydrated()
   window.addEventListener('storage', (e: StorageEvent) => {
     if (e.key !== ORDERS_KEY) return
+    if (e.newValue) {
+      try {
+        ordersMemory = JSON.parse(e.newValue) as Order[]
+        ordersReady = true
+        void idbSet(ORDERS_KEY, ordersMemory)
+        try { window.dispatchEvent(new CustomEvent('pm_orders_updated')) } catch { /* ignore */ }
+        return
+      } catch { /* 아래 IndexedDB 경로 */ }
+    }
     void (async () => {
       const fromIdb = await idbGet<Order[]>(ORDERS_KEY)
       if (!fromIdb || !fromIdb.length) return
@@ -330,6 +340,17 @@ if (typeof window !== 'undefined') {
       ordersReady = true
       try { window.dispatchEvent(new CustomEvent('pm_orders_updated')) } catch { /* ignore */ }
     })()
+  })
+  window.addEventListener('pm_live_applied', (e: Event) => {
+    const key = (e as CustomEvent<{ key?: string }>).detail?.key
+    if (key !== ORDERS_KEY) return
+    try {
+      const raw = localStorage.getItem(ORDERS_KEY)
+      ordersMemory = raw ? (JSON.parse(raw) as Order[]) : []
+      ordersReady = true
+      void idbSet(ORDERS_KEY, ordersMemory)
+    } catch { /* ignore */ }
+    try { window.dispatchEvent(new CustomEvent('pm_orders_updated')) } catch { /* ignore */ }
   })
 }
 
@@ -353,6 +374,7 @@ function enqueueOrders(mut: (prev: Order[]) => Order[]): Promise<boolean> {
     let idbOk = false
     try { await idbSet(ORDERS_KEY, next); idbOk = true } catch { idbOk = false }
     const local = writeLocalOrders(ORDERS_KEY, next)
+    scheduleLivePush(ORDERS_KEY, JSON.stringify(next))
     broadcastDashboardRefresh()
     try { window.dispatchEvent(new CustomEvent('pm_orders_updated')) } catch { /* ignore */ }
     if (!idbOk && local === 'fail' && typeof window !== 'undefined') {

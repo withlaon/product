@@ -6,6 +6,7 @@ import { Header } from './Header'
 import { usePathname } from 'next/navigation'
 import { hydrateShippedOrdersFromServer } from '@/lib/orders'
 import { runMallDisplayNameMigration } from '@/lib/mall-display-names'
+import { installLiveSync } from '@/lib/live-sync'
 
 const NO_LAYOUT_PATHS = ['/login', '/signup', '/oauth']
 
@@ -31,10 +32,47 @@ export function LayoutShell({ children }: { children: React.ReactNode }) {
   // 쇼핑몰 표시명 1회 마이그레이션 → 출고 Supabase 동기화 (로그인·회원가입 제외)
   useEffect(() => {
     if (NO_LAYOUT_PATHS.includes(pathname)) return
+    installLiveSync()
+    const fit = () => {
+      const main = document.querySelector('main') as HTMLElement | null
+      if (!main) return
+      main.style.zoom = '1'
+      const overflow = main.scrollWidth - main.clientWidth
+      if (overflow > 8) {
+        const z = Math.max(0.72, main.clientWidth / main.scrollWidth)
+        main.style.zoom = String(Math.round(z * 1000) / 1000)
+      }
+    }
+    let productStamp = ''
+    const pullProducts = () => {
+      if (document.hidden) return
+      void fetch('/api/pm-products', { cache: 'no-store' })
+        .then(r => r.ok ? r.json() : null)
+        .then(data => {
+          if (!Array.isArray(data) || data.length === 0) return
+          const stamp = data.map((p: { id?: string; updated_at?: string; status?: string }) =>
+            `${p.id ?? ''}:${p.updated_at ?? ''}:${p.status ?? ''}`).join('|')
+          if (stamp === productStamp) return
+          productStamp = stamp
+          try {
+            localStorage.setItem('pm_products_cache_v1', JSON.stringify({ ts: Date.now(), data }))
+          } catch { /* ignore */ }
+          try { window.dispatchEvent(new CustomEvent('pm_products_cache_sync')) } catch { /* ignore */ }
+        })
+        .catch(() => {})
+    }
+    const tFit = window.setTimeout(fit, 50)
+    window.addEventListener('resize', fit)
+    const tProd = window.setInterval(pullProducts, 12000)
     void (async () => {
       await runMallDisplayNameMigration()
       await hydrateShippedOrdersFromServer()
     })()
+    return () => {
+      window.clearTimeout(tFit)
+      window.removeEventListener('resize', fit)
+      window.clearInterval(tProd)
+    }
   }, [pathname])
 
   // 로그인/회원가입 페이지: 사이드바 없이 렌더링

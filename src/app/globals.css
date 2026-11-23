@@ -43,16 +43,15 @@
 /* ─── Base Reset ─────────────────────────────────────────────── */
 *, *::before, *::after { box-sizing: border-box; }
 
-html { -webkit-text-size-adjust: 100%; }
-
-/* 바코드(·SKU) 표시 기본 색 — 빈 값 등은 인라인 color 로 덮어씀 */
-[data-pm-barcode="1"] {
-  color: #0f172a;
+html {
+  -webkit-text-size-adjust: 100%;
+  overflow-x: hidden;
+  max-width: 100%;
 }
 
 body {
   font-family: var(--font-sans);
-  font-size: 14px;
+  font-size: clamp(12px, 0.28vw + 11px, 15px);
   line-height: 1.6;
   color: var(--color-text);
   background: var(--color-bg);
@@ -61,6 +60,13 @@ body {
   -webkit-tap-highlight-color: transparent;
   word-break: keep-all;
   overflow-wrap: break-word;
+  overflow-x: hidden;
+  max-width: 100%;
+}
+
+/* 바코드(·SKU) 표시 기본 색 — 빈 값 등은 인라인 color 로 덮어씀 */
+[data-pm-barcode="1"] {
+  color: #0f172a;
 }
 
 /* ─── Typography ─────────────────────────────────────────────── */
@@ -364,12 +370,32 @@ textarea.pm-input {
 .pm-badge-gray   { background: #f8fafc; color: #475569; box-shadow: inset 0 0 0 1px rgba(71,85,105,0.14); }
 .pm-badge-pink   { background: #fdf2f8; color: #be185d; box-shadow: inset 0 0 0 1px rgba(190,24,93,0.18); }
 
-/* ─── Responsive Safety Net (모니터 폭이 좁아져도 화면 좌우 스크롤 방지) ─── */
+/* ─── Responsive Safety Net (최대화한 모니터 너비에 맞춰 좌우 스크롤 없이 맞춤) ─── */
 img { max-width: 100%; height: auto; }
-table { max-width: 100%; }
+
+main {
+  max-width: 100%;
+}
+
+main table,
+.pm-table {
+  width: 100%;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  table-layout: fixed;
+}
+
+main th,
+main td,
+.pm-table th,
+.pm-table td {
+  min-width: 0 !important;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 
 /* ─── Table ──────────────────────────────────────────────────── */
-.pm-table-wrap { overflow-x: auto; }
+.pm-table-wrap { overflow-x: hidden; max-width: 100%; }
 
 .pm-table {
   width: 100%;

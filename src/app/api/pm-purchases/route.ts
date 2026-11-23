@@ -32,7 +32,8 @@ export async function GET() {
       return NextResponse.json({ error: txt }, { status: res.status })
     }
     const data = await res.json()
-    return NextResponse.json(Array.isArray(data) ? data : [])
+    const rows = Array.isArray(data) ? data : []
+    return NextResponse.json(rows.filter((row: { id?: string; supplier?: string }) => row?.id !== '00000000-0000-4000-8000-000000000001' && row?.supplier !== '__pm_live__'))
   } catch (e) {
     return NextResponse.json({ error: String(e) }, { status: 500 })
   }

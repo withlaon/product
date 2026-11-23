@@ -204,9 +204,13 @@ export default function InvoicePrintPage() {
 
   useEffect(() => {
     setOrders(loadInvoiceQueue())
-    // 출고 저장소도 서버와 동기화해둔다 — 일괄저장 시 기존 출고건 판별(existingIds)이
-    // 로컬 용량 초과 등으로 유실된 캐시 때문에 어긋나지 않도록 보장.
     void hydrateShippedOrdersFromServer()
+    const onLive = (e: Event) => {
+      const key = (e as CustomEvent<{ key?: string }>).detail?.key
+      if (key === 'pm_invoice_queue_v1' || key === 'pm_shipped_orders_v1') setOrders(loadInvoiceQueue())
+    }
+    window.addEventListener('pm_live_applied', onLive)
+    return () => window.removeEventListener('pm_live_applied', onLive)
   }, [])
 
   const filtered = useMemo(() => {

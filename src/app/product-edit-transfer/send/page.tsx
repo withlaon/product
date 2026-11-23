@@ -388,9 +388,19 @@ export default function InvoiceSendPage() {
     let cancelled = false
     hydrateShippedOrdersFromServer().then(() => { if (!cancelled) refreshShipped() })
     const onFocus = () => { hydrateShippedOrdersFromServer().then(() => { if (!cancelled) refreshShipped() }) }
+    const onLive = (e: Event) => {
+      const key = (e as CustomEvent<{ key?: string }>).detail?.key
+      if (key === 'pm_shipped_orders_v1') refreshShipped()
+    }
     const interval = setInterval(onFocus, 60000)
     window.addEventListener('focus', onFocus)
-    return () => { cancelled = true; window.removeEventListener('focus', onFocus); clearInterval(interval) }
+    window.addEventListener('pm_live_applied', onLive)
+    return () => {
+      cancelled = true
+      window.removeEventListener('focus', onFocus)
+      window.removeEventListener('pm_live_applied', onLive)
+      clearInterval(interval)
+    }
   }, [])
 
   /* 출고내역 탭으로 이동 (단건) */

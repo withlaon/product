@@ -189,20 +189,6 @@ function loadProductsFromCache(): Product[] {
   return []
 }
 
-function hasFreshCache(): boolean {
-  try {
-    const raw = localStorage.getItem(PRODUCTS_CACHE_KEY)
-    if (!raw) return false
-    const { ts, data: cached } = JSON.parse(raw)
-    if (!Array.isArray(cached) || !isValidProductCacheData(cached)) {
-      try { localStorage.removeItem(PRODUCTS_CACHE_KEY) } catch {}
-      return false
-    }
-    return Date.now() - ts < PRODUCTS_CACHE_TTL
-  } catch { return false }
-}
-
-
 function loadSavedCats(): string[] | null {
   try { const r = localStorage.getItem(CATS_STORAGE_KEY); return r ? JSON.parse(r) : null } catch { return null }
 }
@@ -1196,8 +1182,7 @@ export default function ProductsPage() {
       setLoading(false)
       setIsRefreshing(false)
 
-      // 신선한 캐시(30분 이내)가 있으면 서버 요청 완전 스킵
-      if (hasFreshCache()) return
+      // 다른 컴퓨터에서 바꾼 상품이 바로 보이도록 캐시가 새로워도 서버를 다시 읽는다
       setIsRefreshing(true)
     }
 
@@ -2695,7 +2680,7 @@ export default function ProductsPage() {
       {/* ── 테이블 ── */}
       {<div className="pm-card overflow-hidden">
         <div className="pm-table-wrap">
-          <table className="pm-table" style={{ minWidth:1500 }}>
+          <table className="pm-table" style={{ width: '100%' }}>
             <thead>
               <tr>
                 <th style={{ width:36 }}><input type="checkbox"/></th>

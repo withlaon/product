@@ -352,11 +352,13 @@ export default function ShippingHistoryPage() {
     const interval = setInterval(onFocus, 60000)
     window.addEventListener('storage', onStorage)
     window.addEventListener('pm_mapping_updated', applyShippedSkuFromMappings)
+    window.addEventListener('pm_live_applied', applyShippedSkuFromMappings)
     window.addEventListener('focus', onFocus)
     return () => {
       cancelled = true
       window.removeEventListener('storage', onStorage)
       window.removeEventListener('pm_mapping_updated', applyShippedSkuFromMappings)
+      window.removeEventListener('pm_live_applied', applyShippedSkuFromMappings)
       window.removeEventListener('focus', onFocus)
       clearInterval(interval)
     }

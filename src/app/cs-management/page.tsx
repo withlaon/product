@@ -554,6 +554,12 @@ export default function CsManagementPage() {
     try {
       if (JSON.stringify(raw) !== JSON.stringify(migrated)) saveCs(migrated)
     } catch { /* ignore */ }
+    const onLive = (e: Event) => {
+      if ((e as CustomEvent<{ key?: string }>).detail?.key !== CS_KEY) return
+      setItems(loadCs())
+    }
+    window.addEventListener('pm_live_applied', onLive)
+    return () => window.removeEventListener('pm_live_applied', onLive)
   }, [])
 
   /* ── 상품 캐시 실시간 워밍: 바코드→약어/옵션명 자동입력이 항상 최신 데이터를 쓰도록 보장 ── */

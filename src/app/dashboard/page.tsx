@@ -1197,6 +1197,7 @@ export default function DashboardPage() {
   /* ── 발주 Supabase 로드 ── */
   const refreshPurchases = useCallback(() => {
     supabase.from('pm_purchases').select('id,order_date,status,items,supplier,ordered_at,received_at')
+      .neq('id', '00000000-0000-4000-8000-000000000001')
       .then(({ data }) => { if (data) setPurchases(data as Purchase[]) })
   }, [])
 
@@ -1270,12 +1271,14 @@ export default function DashboardPage() {
     window.addEventListener('storage', onStorage)
     window.addEventListener(DASHBOARD_REFRESH_EVENT, onCustomRefresh)
     window.addEventListener('pm_products_cache_sync', onCustomRefresh)
+    window.addEventListener('pm_live_applied', onCustomRefresh)
     document.addEventListener('visibilitychange', onVisible)
     window.addEventListener('focus', onFocus)
     return () => {
       window.removeEventListener('storage', onStorage)
       window.removeEventListener(DASHBOARD_REFRESH_EVENT, onCustomRefresh)
       window.removeEventListener('pm_products_cache_sync', onCustomRefresh)
+      window.removeEventListener('pm_live_applied', onCustomRefresh)
       document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener('focus', onFocus)
     }
