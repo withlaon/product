@@ -714,12 +714,12 @@ function MallMappingModal({
             onChange={e => { const r=[...rows]; r[i]={...r[i],productName:e.target.value}; setRows(r) }}/>
           <div style={{ position:'relative' }}>
             <span style={{ position:'absolute',left:9,top:'50%',transform:'translateY(-50%)',fontSize:12,color:'#94a3b8',fontWeight:700,pointerEvents:'none' }}>₩</span>
-            <Input type="number" placeholder="0" value={row.tagPrice} style={{ paddingLeft:22 }}
+            <Input type="number" placeholder="0" value={row.tagPrice} className="pm-input-no-spin" style={{ paddingLeft:22 }}
               onChange={e => { const r=[...rows]; r[i]={...r[i],tagPrice:e.target.value}; setRows(r) }}/>
           </div>
           <div style={{ position:'relative' }}>
             <span style={{ position:'absolute',left:9,top:'50%',transform:'translateY(-50%)',fontSize:12,color:'#94a3b8',fontWeight:700,pointerEvents:'none' }}>₩</span>
-            <Input type="number" placeholder="0" value={row.price} style={{ paddingLeft:22 }}
+            <Input type="number" placeholder="0" value={row.price} className="pm-input-no-spin" style={{ paddingLeft:22 }}
               onChange={e => { const r=[...rows]; r[i]={...r[i],price:e.target.value}; setRows(r) }}/>
           </div>
         </div>

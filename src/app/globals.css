@@ -306,6 +306,16 @@ code, kbd, pre, .font-mono {
 
 .pm-input::placeholder { color: #94a3b8; font-weight: 400; }
 
+.pm-input-no-spin::-webkit-outer-spin-button,
+.pm-input-no-spin::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.pm-input-no-spin {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
 .pm-input:hover:not(:focus) { border-color: rgba(15,23,42,0.2); }
 
 .pm-input:focus {
