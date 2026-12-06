@@ -689,6 +689,7 @@ function MallMappingModal({
       ? [...rm, { mall: MAPPING_UPDATED_META, code: nextAt }]
       : rm
     onSave(cp, rmOut)
+    onClose()
   }
 
   const thS: React.CSSProperties = { fontSize:10.5, fontWeight:800, color:'#64748b', padding:'4px 0' }
@@ -729,8 +730,8 @@ function MallMappingModal({
         * 상품ID를 비우면 해당 쇼핑몰의 매핑·등록현황·판매가가 모두 삭제됩니다.
       </p>
       <div style={{ display:'flex', justifyContent:'flex-end', gap:8, marginTop:16 }}>
-        <Button variant="outline" onClick={onClose}>취소</Button>
-        <Button onClick={handleSave}>매핑 완료</Button>
+        <Button type="button" variant="outline" onClick={onClose}>취소</Button>
+        <Button type="button" onClick={handleSave}>매핑 완료</Button>
       </div>
     </Modal>
   )
@@ -1872,23 +1873,24 @@ export default function ProductsPage() {
   }
 
   const handleMappingSave = async (cp: ChannelPrice[], rm: (string|{mall:string;code:string;name?:string})[]) => {
-    if (!mappingTarget) return
-    const { error } = await pmPatch(mappingTarget.id, { channel_prices: cp, registered_malls: rm })
-    if (!error) {
-      setProducts(prev => prev.map(p => p.id === mappingTarget!.id ? { ...p, channel_prices: cp, registered_malls: rm } : p))
-      // 캐시도 갱신해서 새로고침 없이도 최신 상태 유지
-      try {
-        const raw = localStorage.getItem('pm_products_cache_v1')
-        if (raw) {
-          const { ts, data } = JSON.parse(raw)
-          const newData = (data as Product[]).map((p: Product) => p.id === mappingTarget!.id ? { ...p, channel_prices: cp, registered_malls: rm } : p)
-          localStorage.setItem('pm_products_cache_v1', JSON.stringify({ ts, data: newData }))
-        }
-      } catch {}
-      localStorage.setItem('pm_products_mapping_signal', Date.now().toString())
-    }
-    // Supabase 성공/실패 상관없이 localStorage는 이미 저장됐으므로 항상 이벤트 발송
-    window.dispatchEvent(new CustomEvent('pm_mapping_updated'))
+    const target = mappingTarget
+    if (!target) return
+    try {
+      const { error } = await pmPatch(target.id, { channel_prices: cp, registered_malls: rm })
+      if (!error) {
+        setProducts(prev => prev.map(p => p.id === target.id ? { ...p, channel_prices: cp, registered_malls: rm } : p))
+        try {
+          const raw = localStorage.getItem('pm_products_cache_v1')
+          if (raw) {
+            const { ts, data } = JSON.parse(raw)
+            const newData = (data as Product[]).map((p: Product) => p.id === target.id ? { ...p, channel_prices: cp, registered_malls: rm } : p)
+            localStorage.setItem('pm_products_cache_v1', JSON.stringify({ ts, data: newData }))
+          }
+        } catch { /* ignore */ }
+        localStorage.setItem('pm_products_mapping_signal', Date.now().toString())
+      }
+    } catch { /* 로컬 매핑은 이미 저장됨. 창은 닫는다 */ }
+    try { window.dispatchEvent(new CustomEvent('pm_mapping_updated')) } catch { /* ignore */ }
     setMappingTarget(null)
   }
 
