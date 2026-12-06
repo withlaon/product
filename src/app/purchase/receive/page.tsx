@@ -10,6 +10,7 @@ import {
   syncProductQty,
   apiFetchPurchases, apiInsertPurchase, apiUpdatePurchase, apiDeletePurchase,
 } from '../_shared'
+import { broadcastPmProductsCacheSync } from '@/lib/dashboard-sync'
 import {
   Edit2, Trash2, X, Plus, PackagePlus, CheckCircle2,
   Upload, ChevronLeft, ChevronRight, Package, ChevronDown, ChevronUp,
@@ -24,15 +25,19 @@ const PM_PRODUCTS_CACHE_SYNC_KEY = 'pm_products_cache_sync'
   /api/pm-sync-qty 서버 로직과 동일한 계산을 클라이언트에서도 수행.
 ── */
 type SyncDelta = { prodId: string; optName: string; barcode?: string; orderedDelta: number; receivedDelta: number }
+const normBc = (s?: string | null) => String(s ?? '').trim()
 function applyProductDeltas(prods: PmProduct[], deltas: SyncDelta[]): PmProduct[] {
   return prods.map(prod => {
     const related = deltas.filter(d => d.prodId === prod.id)
     if (!related.length) return prod
     const updatedOptions = prod.options.map((opt: PmOption) => {
-      const delta = related.find(d =>
-        (d.barcode && d.barcode === opt.barcode) ||
-        (!d.barcode && d.optName && (d.optName === opt.name || d.optName === opt.korean_name))
-      )
+      const delta = related.find(d => {
+        const db = normBc(d.barcode)
+        const ob = normBc(opt.barcode)
+        if (db && ob) return db === ob
+        if (!db && d.optName) return d.optName === opt.name || d.optName === opt.korean_name
+        return false
+      })
       if (!delta) return opt
       const newOrdered  = Math.max(0, (opt.ordered  || 0) + delta.orderedDelta)
       const newReceived = Math.max(0, (opt.received || 0) + delta.receivedDelta)
@@ -203,6 +208,19 @@ export default function ReceiveManagePage() {
       window.removeEventListener('pm_products_cache_sync', reload)
     }
   }, [loadProducts])
+
+  /* 서버 수량 반영 후 이 화면과 상품관리 목록을 바로 맞춘다 */
+  const commitQty = async (deltas: SyncDelta[]) => {
+    const rows = deltas.filter(d => d.prodId && (d.orderedDelta !== 0 || d.receivedDelta !== 0))
+    if (!rows.length) return products
+    await syncProductQty(products, rows)
+    const updated = applyProductDeltas(products, rows)
+    setProducts(updated)
+    try { localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data: updated })) } catch { /* ignore */ }
+    broadcastPmProductsCacheSync()
+    try { localStorage.setItem('pm_products_mapping_signal', Date.now().toString()) } catch { /* ignore */ }
+    return updated
+  }
 
   /* ── uKey: 미입고 항목 고유키 ── */
   const uKey = (u: { prodId: string; barcode: string; optName: string }) =>
@@ -379,7 +397,7 @@ export default function ReceiveManagePage() {
     if (!toConfirm.length)       { alert('선택한 항목이 이미 모두 확정되었습니다.'); return }
 
     setSaving(true)
-
+    try {
     // 바코드 기준 우선 매핑, 없으면 상품코드+옵션명으로 매핑
     const deltas = toConfirm.map(item => {
       let prodId = item.prodId
@@ -397,7 +415,7 @@ export default function ReceiveManagePage() {
       return {
         prodId,
         optName:       item.option_name,
-        barcode:       item.barcode || undefined,
+        barcode:       normBc(item.barcode) || undefined,
         orderedDelta:  0,
         receivedDelta: item.received,
       }
@@ -418,27 +436,22 @@ export default function ReceiveManagePage() {
       }
     }
 
-    if (mergedDeltas.length) await syncProductQty(products, mergedDeltas)
+    if (mergedDeltas.length) await commitQty(mergedDeltas)
+    else localStorage.removeItem(CACHE_KEY)
 
     const newKeys = new Set(confirmedKeys)
     for (const item of toConfirm) newKeys.add(`${item.purchaseId}|${item.itemIndex}`)
     setConfirmedKeys(newKeys)
     localStorage.setItem(CONFIRMED_KEY, JSON.stringify([...newKeys]))
 
-    /* ── 옵티미스틱 업데이트 ── */
-    if (mergedDeltas.length) {
-      const updatedProducts = applyProductDeltas(products, mergedDeltas)
-      setProducts(updatedProducts)
-      try { localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data: updatedProducts })) } catch { /* ignore */ }
-    } else {
-      localStorage.removeItem(CACHE_KEY)
-    }
-    localStorage.setItem('pm_products_mapping_signal', Date.now().toString())
-
-    setSaving(false)
     setSelectedKeys(new Set())
     if (!mergedDeltas.length) {
       alert('바코드 또는 상품코드가 매핑된 상품이 없어 수량 반영이 되지 않았습니다.\n입고 상품의 바코드/상품코드를 확인해 주세요.')
+    }
+    } catch (e) {
+      alert(`입고 확정 실패: ${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -468,24 +481,40 @@ export default function ReceiveManagePage() {
       }
 
       const deltas: SyncDelta[] = confirmed.map((u, i) => ({
-        prodId: u.prodId, optName: items[i].option_name, barcode: u.barcode || undefined,
+        prodId: u.prodId, optName: items[i].option_name, barcode: normBc(u.barcode) || undefined,
         orderedDelta: 0, receivedDelta: items[i].received,
       })).filter(d => d.prodId && d.receivedDelta > 0)
 
-      if (deltas.length) await syncProductQty(products, deltas)
-
-      /* ── 옵티미스틱 업데이트: API 캐시 우회, 즉시 상태 반영 ── */
-      const updatedProducts = applyProductDeltas(products, deltas)
-      setProducts(updatedProducts)
-      /* 캐시도 최신 데이터로 교체 → 상품관리탭이 다음 로드 시 즉시 반영 */
-      try { localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data: updatedProducts })) } catch { /* ignore */ }
-      /* storage 이벤트 → 상품관리탭 실시간 갱신 트리거 */
-      localStorage.setItem('pm_products_mapping_signal', Date.now().toString())
+      if (deltas.length) await commitQty(deltas)
 
       await loadPurchases()
       setMiSelected(new Set()); setMiQtys({})
     } catch (e) {
       alert(`입고 확정 실패: ${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  /* ── 미입고 선택 삭제: 발주·미입고를 바코드 기준으로 줄인다 ── */
+  const handleDeleteUnreceived = async () => {
+    const targets = unreceivedList.filter(u => miSelected.has(uKey(u)) && u.qty > 0)
+    if (!targets.length) { alert('삭제할 미입고 품목을 선택하세요.'); return }
+    if (!window.confirm(`선택한 ${targets.length}개 품목을 미입고 내역에서 삭제할까요?\n상품관리의 해당 바코드 발주수량과 미입고 수량도 같이 줄어듭니다.`)) return
+    setSaving(true)
+    try {
+      const deltas: SyncDelta[] = targets.map(u => ({
+        prodId: u.prodId,
+        optName: u.optName,
+        barcode: normBc(u.barcode) || undefined,
+        orderedDelta: -u.qty,
+        receivedDelta: 0,
+      }))
+      await commitQty(deltas)
+      setMiSelected(new Set())
+      setMiQtys({})
+    } catch (e) {
+      alert(`삭제 실패: ${e instanceof Error ? e.message : String(e)}`)
     } finally {
       setSaving(false)
     }
@@ -1048,9 +1077,13 @@ export default function ReceiveManagePage() {
           </div>
           {/* 미입고 입고확정 버튼 */}
           {miSelected.size > 0 && (
-            <div style={{ padding:'10px 14px', borderTop:'1px solid #f1f5f9', flexShrink:0 }}>
+            <div style={{ padding:'10px 14px', borderTop:'1px solid #f1f5f9', flexShrink:0, display:'flex', gap:8 }}>
+              <button onClick={handleDeleteUnreceived} disabled={saving}
+                style={{ flex:1, fontSize: '12.5px', fontWeight:800, color:'#dc2626', background:'white', border:'1.5px solid #fca5a5', borderRadius:8, padding:'9px 0', cursor:saving?'not-allowed':'pointer', display:'flex', alignItems:'center', justifyContent:'center', gap:5 }}>
+                <Trash2 size={13}/>{saving ? '처리 중...' : `삭제 (${miSelected.size}종)`}
+              </button>
               <button onClick={handleConfirmFromUnreceived} disabled={saving}
-                style={{ width:'100%', fontSize: '12.5px', fontWeight:800, color:'white', background:saving?'#a3a3a3':'#059669', border:'none', borderRadius:8, padding:'9px 0', cursor:saving?'not-allowed':'pointer', display:'flex', alignItems:'center', justifyContent:'center', gap:5 }}>
+                style={{ flex:1, fontSize: '12.5px', fontWeight:800, color:'white', background:saving?'#a3a3a3':'#059669', border:'none', borderRadius:8, padding:'9px 0', cursor:saving?'not-allowed':'pointer', display:'flex', alignItems:'center', justifyContent:'center', gap:5 }}>
                 <CheckCircle2 size={13}/>{saving ? '처리 중...' : `입고확정 (${miSelected.size}종)`}
               </button>
             </div>
