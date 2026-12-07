@@ -146,11 +146,60 @@ function storageKey(mall: string, date: string) {
   return `order_reg_v1_${mall}_${date}`
 }
 
+const DAY_INDEX_KEY = 'order_reg_index_v1'
+const dayMem = new Map<string, DayData>()
+
 function loadDayData(mall: string, date: string): DayData | null {
+  const key = storageKey(mall, date)
+  const mem = dayMem.get(key)
+  if (mem?.orders?.length) return mem
   try {
-    const raw = localStorage.getItem(storageKey(mall, date))
-    return raw ? (JSON.parse(raw) as DayData) : null
-  } catch { return null }
+    const raw = localStorage.getItem(key)
+    if (!raw) return mem ?? null
+    const parsed = JSON.parse(raw) as DayData
+    if (parsed?.orders?.length) {
+      dayMem.set(key, parsed)
+      return parsed
+    }
+    return mem ?? (parsed?.mall ? parsed : null)
+  } catch { return mem ?? null }
+}
+
+async function rememberDayIndex(key: string) {
+  const idx = new Set((await idbGet<string[]>(DAY_INDEX_KEY)) ?? [])
+  if (idx.has(key)) return
+  idx.add(key)
+  await idbSet(DAY_INDEX_KEY, [...idx])
+}
+
+/** 이미 localStorage에 있는 주문서도 IndexedDB로 옮겨, 이후 용량 정리로 지워져도 남긴다. */
+async function archiveLocalDays() {
+  const keys: string[] = []
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)
+      if (k?.startsWith('order_reg_v1_')) keys.push(k)
+    }
+  } catch { return }
+  await Promise.all(keys.map(async key => {
+    try {
+      const raw = localStorage.getItem(key)
+      if (!raw) return
+      const data = JSON.parse(raw) as DayData
+      if (!data?.orders?.length && !data?.raw_rows?.length && !data?.toss_raw_aoa?.length) return
+      const prev = await idbGet<DayData>(key)
+      const merged: DayData = {
+        ...(prev ?? data),
+        ...data,
+        orders: (data.orders?.length ?? 0) >= (prev?.orders?.length ?? 0) ? (data.orders ?? []) : (prev?.orders ?? []),
+        raw_rows: data.raw_rows?.length ? data.raw_rows : prev?.raw_rows,
+        toss_raw_aoa: data.toss_raw_aoa?.length ? data.toss_raw_aoa : prev?.toss_raw_aoa,
+      }
+      await idbSet(key, merged)
+      await rememberDayIndex(key)
+      if (!dayMem.get(key)?.orders?.length) dayMem.set(key, merged)
+    } catch { /* 한 날짜가 실패해도 업로드는 계속 */ }
+  }))
 }
 
 /**
@@ -191,16 +240,6 @@ function safeSetItem(key: string, value: string): boolean {
   }
 }
 
-function dayRawOf(data: DayData): DayRawPayload | null {
-  if ((!data.raw_rows || data.raw_rows.length === 0) && (!data.toss_raw_aoa || data.toss_raw_aoa.length === 0)) return null
-  return {
-    raw_rows: data.raw_rows,
-    toss_raw_aoa: data.toss_raw_aoa,
-    toss_sheet_name: data.toss_sheet_name,
-    toss_row1_value: data.toss_row1_value,
-  }
-}
-
 function slimDay(data: DayData): DayData {
   if (!data.raw_rows && !data.toss_raw_aoa) return data
   const slim: DayData = { ...data }
@@ -209,20 +248,30 @@ function slimDay(data: DayData): DayData {
   return slim
 }
 
-function saveDayData(data: DayData): boolean {
+/** 주문서는 IndexedDB가 기준이다. localStorage는 들어가는 만큼만 두고, 넘치면 알림 없이 넘어간다. */
+async function saveDayData(data: DayData): Promise<boolean> {
   const key = storageKey(data.mall, data.date)
-  const raw = dayRawOf(data)
-  evacuateOrderRegRawSync(raw ? key : undefined)
-  if (raw) void idbSet(key, raw)
-  const ok = safeSetItem(key, JSON.stringify(slimDay(data)))
-  if (!ok) {
-    alert(
-      '저장 실패: 브라우저 저장공간(localStorage)이 가득 찼습니다.\n\n' +
-      '오래된 주문 데이터를 정리했지만 여전히 공간이 부족합니다.\n' +
-      '브라우저 설정에서 사이트 데이터를 정리하거나 관리자에게 문의해주세요.'
-    )
+  dayMem.set(key, data)
+  let idbOk = false
+  try {
+    await archiveLocalDays()
+    await idbSet(key, data)
+    await rememberDayIndex(key)
+    idbOk = true
+  } catch { /* IndexedDB를 못 쓰면 localStorage만 시도 */ }
+
+  evacuateOrderRegRawSync(key)
+  dropRegenerableCaches()
+  const slim = slimDay(data)
+  let localOk = safeSetItem(key, JSON.stringify(slim))
+  if (!localOk) {
+    const light: DayData = { ...slim, orders: slim.orders.map(o => ({ ...o, extra_data: undefined })) }
+    localOk = safeSetItem(key, JSON.stringify(light))
   }
-  return ok
+  if (!localOk && idbOk) {
+    try { localStorage.removeItem(key) } catch { /* 전체 원본은 IndexedDB에 있다 */ }
+  }
+  return idbOk || localOk
 }
 
 /* ─── 모든 날짜의 DayData 조회 (다운로드용) ─────────────── */
@@ -241,18 +290,29 @@ export function loadAllDayData(mall: string): DayData[] {
   return result
 }
 
-/** 송장 파일 재생성용. localStorage의 주문 목록에 IndexedDB에 둔 원본 엑셀을 합친다. */
+/** 송장 파일 재생성용. IndexedDB에 둔 전체 주문서·원본 엑셀을 localStorage 목록과 합친다. */
 export async function loadAllDayDataWithRaw(mall: string): Promise<DayData[]> {
   const days = loadAllDayData(mall)
-  await Promise.all(days.map(async day => {
-    const extra = await idbGet<DayRawPayload>(storageKey(day.mall || mall, day.date))
-    if (!extra) return
-    if (!day.raw_rows?.length && extra.raw_rows?.length) day.raw_rows = extra.raw_rows
-    if (!day.toss_raw_aoa?.length && extra.toss_raw_aoa?.length) day.toss_raw_aoa = extra.toss_raw_aoa
-    if (!day.toss_sheet_name && extra.toss_sheet_name) day.toss_sheet_name = extra.toss_sheet_name
-    if (day.toss_row1_value == null && extra.toss_row1_value != null) day.toss_row1_value = extra.toss_row1_value
+  const byKey = new Map(days.map(day => [storageKey(day.mall || mall, day.date), day]))
+  const prefix = `order_reg_v1_${mall}_`
+  const idx = (await idbGet<string[]>(DAY_INDEX_KEY)) ?? []
+  await Promise.all(idx.filter(key => key.startsWith(prefix)).map(async key => {
+    const fromIdb = await idbGet<DayData | DayRawPayload>(key)
+    if (!fromIdb) return
+    const cur = byKey.get(key)
+    const stored = fromIdb as DayData
+    if (stored.orders?.length && (!cur || stored.orders.length >= (cur.orders?.length ?? 0))) {
+      byKey.set(key, { ...(cur ?? stored), ...stored })
+      return
+    }
+    if (!cur) return
+    const extra = fromIdb as DayRawPayload
+    if (!cur.raw_rows?.length && extra.raw_rows?.length) cur.raw_rows = extra.raw_rows
+    if (!cur.toss_raw_aoa?.length && extra.toss_raw_aoa?.length) cur.toss_raw_aoa = extra.toss_raw_aoa
+    if (!cur.toss_sheet_name && extra.toss_sheet_name) cur.toss_sheet_name = extra.toss_sheet_name
+    if (cur.toss_row1_value == null && extra.toss_row1_value != null) cur.toss_row1_value = extra.toss_row1_value
   }))
-  return days
+  return [...byKey.values()]
 }
 
 /* ─── 유틸리티 ───────────────────────────────────────────── */
@@ -807,19 +867,22 @@ export default function OrderRegistrationPage() {
      (raw_rows/toss_raw_aoa 원본 백업까지 포함해 부피가 크므로, 누적되면
      localStorage 용량 초과로 "두번째 몰 업로드부터 조용히 실패"하는 문제를 예방) */
   useEffect(() => {
-    try {
-      const cutoff = new Date()
-      cutoff.setDate(cutoff.getDate() - 90)
-      const cutoffStr = `${cutoff.getFullYear()}-${String(cutoff.getMonth() + 1).padStart(2, '0')}-${String(cutoff.getDate()).padStart(2, '0')}`
-      const toRemove: string[] = []
-      for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i)
-        if (!key || !key.startsWith('order_reg_v1_')) continue
-        const datePart = key.slice(key.lastIndexOf('_') + 1)
-        if (/^\d{4}-\d{2}-\d{2}$/.test(datePart) && datePart < cutoffStr) toRemove.push(key)
-      }
-      toRemove.forEach(k => localStorage.removeItem(k))
-    } catch { /* ignore */ }
+    void (async () => {
+      await archiveLocalDays()
+      try {
+        const cutoff = new Date()
+        cutoff.setDate(cutoff.getDate() - 90)
+        const cutoffStr = `${cutoff.getFullYear()}-${String(cutoff.getMonth() + 1).padStart(2, '0')}-${String(cutoff.getDate()).padStart(2, '0')}`
+        const toRemove: string[] = []
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i)
+          if (!key || !key.startsWith('order_reg_v1_')) continue
+          const datePart = key.slice(key.lastIndexOf('_') + 1)
+          if (/^\d{4}-\d{2}-\d{2}$/.test(datePart) && datePart < cutoffStr) toRemove.push(key)
+        }
+        toRemove.forEach(k => localStorage.removeItem(k))
+      } catch { /* ignore */ }
+    })()
   }, [])
 
   /* 마운트 시 오늘 현황 로드 */
@@ -829,9 +892,19 @@ export default function OrderRegistrationPage() {
 
   useEffect(() => {
     if (!selectedMall) return
-    setDayData(loadDayData(selectedMall, currentDate))
+    const local = loadDayData(selectedMall, currentDate)
+    setDayData(local)
     setImportMsg(null)
     setCheckedIds(new Set())
+    let cancel = false
+    const key = storageKey(selectedMall, currentDate)
+    void idbGet<DayData>(key).then(fromIdb => {
+      if (cancel || !fromIdb?.orders?.length) return
+      if ((local?.orders?.length ?? 0) >= fromIdb.orders.length) return
+      dayMem.set(key, fromIdb)
+      setDayData(fromIdb)
+    })
+    return () => { cancel = true }
   }, [selectedMall, currentDate])
 
   const orders = dayData?.orders ?? []
@@ -1277,11 +1350,7 @@ export default function OrderRegistrationPage() {
           toss_row1_value: tossRow1Value,
           uploaded_at: uploadedAt,
         }
-        const rawPayload = dayRawOf(newData)
-        if (rawPayload) {
-          await idbSet(storageKey(capturedMall, today), rawPayload)
-        }
-        saveDayData(newData)
+        await saveDayData(newData)
         setDayData(newData)
         setCurrentDate(today)
 
