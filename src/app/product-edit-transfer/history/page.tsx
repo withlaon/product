@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import * as XLSX from 'xlsx'
 import { ChevronLeft, ChevronRight, Package, Truck, CheckCircle2, RotateCcw, PackageCheck, FileDown, Pencil, Check, X, Search, HeadphonesIcon, AlertTriangle, Clock, RefreshCw, TrendingDown, Wand2, Zap } from 'lucide-react'
 import {
@@ -182,6 +182,84 @@ function runStockDeductionForOrders(orders: ShippedOrder[], products: CachedProd
   return { stockChanges, updatedProducts, notFound, stockAppliedIds }
 }
 
+function optionCurrentStock(opt: CachedOption): number {
+  return opt.current_stock !== undefined
+    ? opt.current_stock
+    : Math.max(0, (opt.received ?? 0) - (opt.sold ?? 0))
+}
+
+function findFirstOptionByBarcode(products: CachedProduct[], barcode: string): { productId: string; index: number; stock: number } | null {
+  const bc = barcode.trim()
+  if (!bc) return null
+  for (const product of products) {
+    for (let i = 0; i < (product.options ?? []).length; i++) {
+      const opt = product.options[i]
+      if ((opt.barcode ?? '').trim() !== bc) continue
+      return { productId: product.id, index: i, stock: optionCurrentStock(opt) }
+    }
+  }
+  return null
+}
+
+/** 출고확정으로 빠진 수량을 기존 바코드 상품에 되돌리고, 수정한 바코드 상품에서 같은 수량만큼 뺀다. */
+async function moveAppliedStockBetweenBarcodes(
+  oldBc: string,
+  newBc: string,
+  qty: number,
+): Promise<'ok' | 'no-products' | 'new-missing' | 'old-missing' | 'patch-fail'> {
+  const from = oldBc.trim()
+  const to = newBc.trim()
+  if (qty <= 0 || from === to) return 'ok'
+  const products = await fetchPmProductsListForStock()
+  if (products.length === 0) return 'no-products'
+  const oldHit = findFirstOptionByBarcode(products, from)
+  const newHit = to ? findFirstOptionByBarcode(products, to) : null
+  if (to && !newHit) return 'new-missing'
+  if (oldHit && newHit && oldHit.productId === newHit.productId && oldHit.index === newHit.index) return 'ok'
+
+  const stockChanges: Record<string, Record<number, number>> = {}
+  const writeStock = (hit: { productId: string; index: number; stock: number }, next: number) => {
+    if (!stockChanges[hit.productId]) stockChanges[hit.productId] = {}
+    stockChanges[hit.productId][hit.index] = next
+  }
+  if (oldHit) {
+    const base = stockChanges[oldHit.productId]?.[oldHit.index] ?? oldHit.stock
+    writeStock(oldHit, base + qty)
+  }
+  if (newHit) {
+    const base = stockChanges[newHit.productId]?.[newHit.index] ?? newHit.stock
+    writeStock(newHit, Math.max(0, base - qty))
+  }
+  if (Object.keys(stockChanges).length === 0) return from && !oldHit ? 'old-missing' : 'ok'
+
+  const sameProduct = oldHit && newHit && oldHit.productId === newHit.productId
+  if (sameProduct || !oldHit || !newHit) {
+    const patchResult = await patchStockChangesToServer(stockChanges)
+    if (!patchResult.ok) return 'patch-fail'
+  } else {
+    const restored = await patchStockChangesToServer({ [oldHit.productId]: stockChanges[oldHit.productId] })
+    if (!restored.ok) return 'patch-fail'
+    const deducted = await patchStockChangesToServer({ [newHit.productId]: stockChanges[newHit.productId] })
+    if (!deducted.ok) {
+      await patchStockChangesToServer({ [oldHit.productId]: { [oldHit.index]: oldHit.stock } })
+      return 'patch-fail'
+    }
+  }
+
+  const updatedProducts = products.map(p => {
+    const changes = stockChanges[p.id]
+    if (!changes) return p
+    return {
+      ...p,
+      options: p.options.map((o, i) => (i in changes ? { ...o, current_stock: changes[i]! } : o)),
+    }
+  })
+  saveCachedProducts(updatedProducts)
+  broadcastPmProductsCacheSync()
+  if (from && !oldHit) return 'old-missing'
+  return 'ok'
+}
+
 /* ─── 바코드 자동매칭 (lib/orders.ts 공용 로직 사용) ───────── */
 type AutoMatchResult = AutoMatchBarcodeResult
 
@@ -294,6 +372,7 @@ export default function ShippingHistoryPage() {
   const LOW_STOCK_THRESHOLD = 10
   const [stockResultModal, setStockResultModal] = useState(false)
   const [stockResultData,  setStockResultData]  = useState<StockResultData | null>(null)
+  const barcodeSaveLock = useRef(false)
 
   const applyShippedSkuFromMappings = () => {
     const maps = loadMappings()
@@ -314,15 +393,60 @@ export default function ShippingHistoryPage() {
     setShipped(next.filter(isVisibleInShippingHistory))
   }
 
-  /** 리스트/수정에서 바코드 저장 시 주문관리 매핑(pm_product_mapping_v1)과 출고건 sku 동시 반영 */
-  const persistBarcodeForOrderItem = (order: ShippedOrder, barcodeRaw: string, productName?: string, optionVal?: string) => {
+  /** 리스트/수정에서 바코드 저장 시 주문관리 매핑(pm_product_mapping_v1)과 출고건 sku 동시 반영.
+   *  이미 재고가 차감된 출고는 기존 바코드 상품에 수량을 되돌리고 새 바코드 상품에서 뺀다.
+   *  재고를 옮길 수 없으면 false 를 반환하고 바코드는 저장하지 않는다. */
+  const persistBarcodeForOrderItem = async (
+    order: ShippedOrder,
+    barcodeRaw: string,
+    productName?: string,
+    optionVal?: string,
+    source?: { productName: string; option: string; oldBarcode: string },
+  ): Promise<boolean> => {
     const bc = barcodeRaw.trim()
     const item = order.items[0]
-    if (!item) return
+    if (!item) return false
+    if (barcodeSaveLock.current) return false
+    barcodeSaveLock.current = true
+    try {
     const pn = (productName ?? item.product_name ?? '').trim()
     const opt = optionVal !== undefined ? optionVal : (item.option ?? '')
-    const key = makeMappingKey(pn, opt)
     const maps = loadMappings()
+    const sourcePn = (source?.productName ?? item.product_name ?? '').trim()
+    const sourceOpt = source?.option ?? item.option ?? ''
+    const oldBc = (source?.oldBarcode ?? resolveMappedBarcode(maps, item)).trim()
+    if (oldBc !== bc) {
+      const all = loadShippedOrders()
+      const sameKey = pn === sourcePn && opt === sourceOpt
+      const targets = all.filter(o => {
+        if (o.stock_applied !== true) return false
+        const it = o.items[0]
+        if (!it) return false
+        if (resolveMappedBarcode(maps, it).trim() !== oldBc) return false
+        if (!sameKey) return o.id === order.id
+        return (it.product_name ?? '').trim() === sourcePn && (it.option ?? '') === sourceOpt
+      })
+      const qty = targets.reduce((sum, o) => sum + (Number(o.items[0]?.quantity) || 1), 0)
+      if (qty > 0) {
+        const moved = await moveAppliedStockBetweenBarcodes(oldBc, bc, qty)
+        if (moved === 'no-products') {
+          alert('상품 목록을 불러오지 못해 재고를 옮기지 못했습니다.\n바코드는 저장하지 않았습니다.')
+          return false
+        }
+        if (moved === 'new-missing') {
+          alert('수정한 바코드에 해당하는 상품이 상품관리에 없습니다.\n재고는 바꾸지 않았고 바코드도 저장하지 않았습니다.')
+          return false
+        }
+        if (moved === 'patch-fail') {
+          alert('재고 반영에 실패했습니다. 바코드는 저장하지 않았습니다.')
+          return false
+        }
+        if (moved === 'old-missing') {
+          alert('기존 바코드 상품을 찾지 못해 그 재고는 되돌리지 못했습니다.\n수정한 바코드 상품의 재고만 차감했습니다.')
+        }
+      }
+    }
+    const key = makeMappingKey(pn, opt)
     const cur = lookupMapping(maps, pn, opt)
     const nextMaps: typeof maps = { ...maps, [key]: { ...cur, ...(bc ? { barcode: bc } : { barcode: '' }) } }
     saveMappings(nextMaps)
@@ -337,6 +461,8 @@ export default function ShippingHistoryPage() {
     saveShippedOrders(updated)
     setShipped(updated.filter(isVisibleInShippingHistory))
     try { window.dispatchEvent(new CustomEvent('pm_mapping_updated')) } catch { /* ignore */ }
+    return true
+    } finally { barcodeSaveLock.current = false }
   }
 
   useEffect(() => {
@@ -466,8 +592,23 @@ export default function ShippingHistoryPage() {
   }
 
   /* ── 인라인 편집 저장 ── */
-  const saveEdit = (id: string) => {
+  const saveEdit = async (id: string) => {
     if (!editFields) return
+    const original = loadShippedOrders().find(o => o.id === id)
+    if (!original) return
+    const oldItem = original.items[0]
+    const savedBarcode = await persistBarcodeForOrderItem(
+      original,
+      editFields.barcode,
+      editFields.product_name,
+      editFields.option,
+      {
+        productName: oldItem?.product_name ?? '',
+        option: oldItem?.option ?? '',
+        oldBarcode: resolveMappedBarcode(loadMappings(), oldItem ?? {}),
+      },
+    )
+    if (!savedBarcode) return
     const all = loadShippedOrders()
     const updated = all.map(o => {
       if (o.id !== id) return o
@@ -490,9 +631,6 @@ export default function ShippingHistoryPage() {
     setShipped(updated.filter(isVisibleInShippingHistory))
     setEditingId(null)
     setEditFields(null)
-
-    const saved = updated.find(o => o.id === id)
-    if (saved) persistBarcodeForOrderItem(saved, editFields.barcode)
   }
 
   const cancelEdit = () => { setEditingId(null); setEditFields(null) }
@@ -1149,7 +1287,10 @@ export default function ShippingHistoryPage() {
                     onBlur={e => {
                       const v = e.target.value.trim()
                       if (v === (barcode || '').trim()) return
-                      persistBarcodeForOrderItem(o, v, item?.product_name, item?.option)
+                      const input = e.target
+                      void persistBarcodeForOrderItem(o, v, item?.product_name, item?.option).then(ok => {
+                        if (!ok) input.value = barcode
+                      })
                     }}
                     style={{
                       width: '100%', maxWidth: 160, height: 28, fontSize: '11px', fontWeight: 700, fontFamily: 'monospace',
