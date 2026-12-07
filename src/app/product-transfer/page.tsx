@@ -43,16 +43,96 @@ function loadMyProductsFromCache(allowStale = true): MyProduct[] {
   try {
     const raw = localStorage.getItem(PRODUCTS_CACHE_KEY)
     if (!raw) return []
-    const parsed = JSON.parse(raw) as { ts: number; data: MyProduct[] }
-    if (!Array.isArray(parsed.data) || parsed.data.length === 0) return []
-    const isFresh = Date.now() - parsed.ts < PRODUCTS_CACHE_TTL
-    if (isFresh || allowStale) return parsed.data
+    const parsed = JSON.parse(raw) as { ts?: number; data?: MyProduct[] } | MyProduct[]
+    const data = Array.isArray(parsed) ? parsed : parsed?.data
+    if (!Array.isArray(data) || data.length === 0) return []
+    if (Array.isArray(parsed)) return data
+    const isFresh = Date.now() - (parsed.ts ?? 0) < PRODUCTS_CACHE_TTL
+    if (isFresh || allowStale) return data
   } catch {}
   return []
 }
 
 function saveProductsToCache(data: MyProduct[]) {
   try { localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify({ ts: Date.now(), data })) } catch {}
+}
+
+function normOptText(s: string) {
+  return s.toLowerCase().replace(/[\s,_\-/]/g, '')
+}
+
+/** 주문서 옵션 문구로 내 상품 옵션(바코드)을 찾는다. 옵션이 하나뿐이면 그 바코드를 쓴다. */
+function matchOrderOption(opt: string, productOpts: MyProductOption[]): MyProductOption | undefined {
+  const pool = productOpts.filter(o => (o.barcode || '').trim())
+  const opts = pool.length ? pool : productOpts
+  if (opts.length === 0) return undefined
+  if (!opt.trim()) return opts.length === 1 ? opts[0] : undefined
+  if (opts.length === 1) return opts[0]
+
+  const normOpt = normOptText(opt)
+  const exact = opts.find(o => normOptText(o.name) === normOpt)
+    ?? opts.find(o => o.korean_name && normOptText(o.korean_name) === normOpt)
+  if (exact) return exact
+
+  const colorM = opt.match(/색상\s*[=:]\s*([^,\]\n]+)/i)
+  const sizeM  = opt.match(/사이즈\s*[=:]\s*([^,\]\n]+)/i)
+  if (colorM) {
+    const nc = normOptText(colorM[1])
+    const ns = sizeM ? normOptText(sizeM[1]) : null
+    if (ns) {
+      const cs = opts.find(o =>
+        o.korean_name && normOptText(o.korean_name) === nc &&
+        normOptText(o.size ?? 'free') === ns
+      )
+      if (cs) return cs
+    }
+    const co = opts.find(o => o.korean_name && normOptText(o.korean_name) === nc)
+    if (co) return co
+  }
+
+  const slashParts = opt.split('/')
+  if (slashParts.length >= 2) {
+    const nc = normOptText(slashParts[0].trim())
+    const ns = normOptText(slashParts[slashParts.length - 1].trim())
+    const slashMatch =
+      opts.find(o =>
+        o.korean_name && normOptText(o.korean_name) === nc &&
+        normOptText(o.size ?? 'free') === ns
+      ) ??
+      opts.find(o =>
+        normOptText(o.name) === nc &&
+        normOptText(o.size ?? 'free') === ns
+      )
+    if (slashMatch) return slashMatch
+  }
+
+  const colorCandidates = opts.filter(o =>
+    o.korean_name && normOptText(o.korean_name).length > 0 &&
+    normOpt.includes(normOptText(o.korean_name))
+  )
+  if (colorCandidates.length === 1) return colorCandidates[0]
+  if (colorCandidates.length > 1) {
+    const withSize = colorCandidates.find(o => {
+      const ns = normOptText(o.size ?? 'free')
+      return ns !== 'free' && normOpt.includes(ns)
+    })
+    if (withSize) return withSize
+    return colorCandidates.find(o => normOptText(o.size ?? 'free') === 'free') ?? colorCandidates[0]
+  }
+
+  return (
+    opts.find(o => normOptText(o.name) !== '' && normOpt.includes(normOptText(o.name))) ??
+    opts.find(o => o.korean_name && normOptText(o.korean_name).includes(normOpt))
+  )
+}
+
+function barcodeOfProduct(product: MyProduct | undefined, orderOption: string, myOptionName?: string): string {
+  if (!product) return ''
+  if (myOptionName) {
+    const named = product.options.find(o => o.name === myOptionName && (o.barcode || '').trim())
+    if (named?.barcode) return named.barcode.trim()
+  }
+  return matchOrderOption(orderOption, product.options)?.barcode?.trim() || ''
 }
 
 async function fetchProductsWithTimeout(): Promise<MyProduct[]> {
@@ -685,72 +765,7 @@ export default function OrdersPage() {
 
     const normalize = (s: string) => s.toLowerCase().replace(/[\s,_\-]/g, '')
 
-    const matchOption = (opt: string, productOpts: MyProductOption[]): MyProductOption | undefined => {
-      if (!opt) return undefined
-      const normOpt = normalize(opt)
-
-      // 1. 정확 일치 (이름 또는 한글명)
-      const exact = productOpts.find(o => normalize(o.name) === normOpt) ??
-                    productOpts.find(o => o.korean_name && normalize(o.korean_name) === normOpt)
-      if (exact) return exact
-
-      // 2. 의류 "[색상=X, 사이즈=Y]" 형식 파싱
-      const colorM = opt.match(/색상\s*[=:]\s*([^,\]\n]+)/i)
-      const sizeM  = opt.match(/사이즈\s*[=:]\s*([^,\]\n]+)/i)
-      if (colorM) {
-        const nc = normalize(colorM[1])
-        const ns = sizeM ? normalize(sizeM[1]) : null
-        if (ns) {
-          const cs = productOpts.find(o =>
-            o.korean_name && normalize(o.korean_name) === nc &&
-            normalize(o.size ?? 'free') === ns
-          )
-          if (cs) return cs
-        }
-        const co = productOpts.find(o => o.korean_name && normalize(o.korean_name) === nc)
-        if (co) return co
-      }
-
-      // 3. "색상/사이즈" 슬래시 형식 파싱 (예: "베이지/M", "베이지/FREE")
-      const slashParts = opt.split('/')
-      if (slashParts.length >= 2) {
-        const nc = normalize(slashParts[0].trim())
-        const ns = normalize(slashParts[slashParts.length - 1].trim())
-        const slashMatch =
-          productOpts.find(o =>
-            o.korean_name && normalize(o.korean_name) === nc &&
-            normalize(o.size ?? 'free') === ns
-          ) ??
-          productOpts.find(o =>
-            normalize(o.name) === nc &&
-            normalize(o.size ?? 'free') === ns
-          )
-        if (slashMatch) return slashMatch
-      }
-
-      // 4. 한글명 contains 매칭 + 동일 색상 여러 사이즈일 때 사이즈로 추가 필터
-      const colorCandidates = productOpts.filter(o =>
-        o.korean_name && normalize(o.korean_name).length > 0 &&
-        normOpt.includes(normalize(o.korean_name))
-      )
-      if (colorCandidates.length === 1) return colorCandidates[0]
-      if (colorCandidates.length > 1) {
-        // 옵션 문자열 안에 사이즈가 포함된 후보 우선
-        const withSize = colorCandidates.find(o => {
-          const ns = normalize(o.size ?? 'free')
-          return ns !== 'free' && normOpt.includes(ns)
-        })
-        if (withSize) return withSize
-        // FREE 사이즈 후보 반환
-        return colorCandidates.find(o => normalize(o.size ?? 'free') === 'free') ?? colorCandidates[0]
-      }
-
-      // 5. 이름 contains 또는 한글명이 옵션 문자열에 포함
-      return (
-        productOpts.find(o => normalize(o.name) !== '' && normOpt.includes(normalize(o.name))) ??
-        productOpts.find(o => o.korean_name && normalize(o.korean_name).includes(normOpt))
-      )
-    }
+    const matchOption = matchOrderOption
 
     const matchProduct = (productName: string): MyProduct | undefined => {
       const norm = normalize(productName)
@@ -873,6 +888,8 @@ export default function OrdersPage() {
     }
     const p = myProducts.find(p => p.id === productId)
     if (!p) return
+    const [, orderOption] = splitMappingKey(key)
+    const matched = matchOrderOption(orderOption, p.options)
     setDraftMappings(prev => ({
       ...prev,
       [key]: {
@@ -880,8 +897,8 @@ export default function OrdersPage() {
         product_id: p.id,
         product_code: p.code,
         my_product_name: p.name,
-        my_option_name: undefined,
-        barcode: undefined,
+        my_option_name: matched?.name,
+        barcode: matched?.barcode,
         abbreviation: p.abbr || prev[key].abbreviation,
         loca: p.loca || prev[key].loca,
       },
@@ -901,18 +918,16 @@ export default function OrdersPage() {
   }
 
   const saveMapping = () => {
-    // 저장 직전 한 번 더 바코드 자동 보완 시도 — "자동매핑" 버튼을 누르지 않았거나
-    // 첫 시도에서 옵션 텍스트 매칭에 실패했던 항목까지 최대한 채워서, 저장 후에도
-    // 바코드가 비어있는 채로 남는 경우를 최소화한다.
+    // 저장 직전 한 번 더 바코드 자동 보완. 옵션이 하나인 상품은 그 바코드를 바로 쓴다.
     const finalDraft: MappingStore = { ...draftMappings }
     Object.entries(finalDraft).forEach(([key, m]) => {
       if (m.barcode || !m.product_id) return
-      const [productName, option] = splitMappingKey(key)
+      const [, option] = splitMappingKey(key)
       const p = myProducts.find(pr => pr.id === m.product_id)
-      if (!p || !option) return
-      const fuzzy = autoMatchBarcode(productName, option, [p])
-      const opt = fuzzy ? p.options.find(o => o.barcode === fuzzy.barcode) : undefined
-      if (opt) finalDraft[key] = { ...m, my_option_name: opt.name, barcode: opt.barcode }
+      const bc = barcodeOfProduct(p, option, m.my_option_name)
+      if (!bc || !p) return
+      const opt = p.options.find(o => (o.barcode || '').trim() === bc)
+      finalDraft[key] = { ...m, my_option_name: opt?.name ?? m.my_option_name, barcode: bc }
     })
 
     // ⚠️ draftMappings 는 매핑 모달을 열 때 대상 주문(오늘/선택분)의 키만 담고 있어
@@ -936,6 +951,19 @@ export default function OrdersPage() {
       }),
     }))
     saveShippedOrders(updatedShipped)
+
+    // 주문관리 목록의 바코드칸은 매핑 바코드를 우선 보여주고, 없으면 item.sku 를 본다.
+    // 매핑 완료 즉시 같은 상품명의 주문에도 sku 를 바코드로 남긴다.
+    const nextOrders = orders.map(order => ({
+      ...order,
+      items: order.items.map(item => {
+        const bc = resolveMappedBarcode(merged, item)
+        if (!bc || (item.sku || '').trim() === bc) return item
+        return { ...item, sku: bc }
+      }),
+    }))
+    setOrders(nextOrders)
+    saveOrders(nextOrders)
 
     try { window.dispatchEvent(new CustomEvent('pm_mapping_updated')) } catch { /* ignore */ }
     setShowMapping(false)
@@ -1095,7 +1123,10 @@ export default function OrdersPage() {
         <div style={{ overflow: 'hidden' }}>
           {item && (() => {
             const m = lookupMapping(mappings, item.product_name, item.option)
-            const barcode = (m.barcode?.trim() || item.sku?.trim()) || '-'
+            const fromProduct = m.product_id
+              ? barcodeOfProduct(myProducts.find(p => p.id === m.product_id), item.option ?? '', m.my_option_name)
+              : ''
+            const barcode = (m.barcode?.trim() || fromProduct || item.sku?.trim()) || '-'
             const abbr = m.abbreviation?.trim()
             return (
               <p data-pm-barcode="1" style={{ fontSize: '11px', fontFamily: 'monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', margin: 0 }}>

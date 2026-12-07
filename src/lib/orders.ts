@@ -501,13 +501,40 @@ export function makeMappingKey(product_name: string, option?: string): string {
   return option ? `${product_name}|||${option}` : product_name
 }
 
-/** 매핑 조회 (복합키 → 상품명만 순으로 폴백) */
+function normMapText(s: string): string {
+  return s.toLowerCase().replace(/[\s\-_,./()（）【】\[\]]/g, '')
+}
+
+/** 매핑 조회. 상품명·옵션 표기가 조금 달라도 바코드가 있는 매핑을 찾는다. */
 export function lookupMapping(mappings: MappingStore, product_name: string, option?: string): ProductMapping {
-  if (option) {
-    const key = makeMappingKey(product_name, option)
-    if (mappings[key]) return mappings[key]
+  const name = product_name ?? ''
+  const opt = option ?? ''
+  const exact = opt ? mappings[makeMappingKey(name, opt)] : undefined
+  if (exact?.barcode) return exact
+  if (!opt && mappings[name]?.barcode) return mappings[name]
+
+  const nn = normMapText(name)
+  const no = normMapText(opt)
+  let best: ProductMapping | undefined
+  let bestScore = 0
+  if (nn) {
+    for (const [k, v] of Object.entries(mappings)) {
+      if (!v?.barcode) continue
+      const [pn, po] = splitMappingKey(k)
+      if (normMapText(pn) !== nn) continue
+      const npo = normMapText(po)
+      let score = 1
+      if (!no && !npo) score = 4
+      else if (no && npo && npo === no) score = 5
+      else if (no && npo && (no.includes(npo) || npo.includes(no))) score = 3
+      else if (!no) score = 2
+      else continue
+      if (score > bestScore) { best = v; bestScore = score }
+    }
   }
-  if (mappings[product_name]) return mappings[product_name]
+  if (best) return best
+  if (exact) return exact
+  if (mappings[name]) return mappings[name]
   return { abbreviation: '', loca: '' }
 }
 
