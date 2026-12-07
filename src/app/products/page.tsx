@@ -10,7 +10,6 @@ import { supabase } from '@/lib/supabase'
 import {
   loadShippedOrders, loadMappings, lookupMapping,
   isShippedOrderDelivered, shippedOrderLocalYmd, ymdComparable,
-  type ShippedOrder, type MappingStore,
 } from '@/lib/orders'
 import { archiveAmountsAndPurgeTracesForDeletedProduct, purgeDataByBarcodes } from '@/lib/product-delete-cascade'
 import { DASHBOARD_REFRESH_EVENT, broadcastPmProductsCacheSync } from '@/lib/dashboard-sync'
@@ -884,49 +883,6 @@ function ymdAddOneYear(since: string): string {
   return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`
 }
 
-/** 출고내역 기준, 등록일 이후~endExclusive 전까지 출고확정분 판매 수량(endExclusive null 이면 상한 없음) */
-function shippedQtySinceForProduct(
-  p: Product,
-  since: string,
-  endExclusive: string | null,
-  shipped: ShippedOrder[],
-  mappings: MappingStore,
-  abbrOptIdx: Record<string, string>,
-  abbrIdx: Record<string, string>,
-): number {
-  if (!since) return 0
-  const myBcs = new Set((p.options ?? []).map(o => o.barcode).filter(Boolean) as string[])
-  if (myBcs.size === 0) return 0
-
-  const extractOptVal = (opt?: string): string => {
-    if (!opt) return ''
-    return opt.split(',').map(s => { const e = s.indexOf('='); return e >= 0 ? s.slice(e + 1).trim() : s.trim() }).join(', ')
-  }
-  const normStr = (s: string) => s.replace(/\s/g, '').toLowerCase()
-
-  let qty = 0
-  for (const order of shipped) {
-    if (!isShippedOrderDelivered(order)) continue
-    const shippedDate = shippedOrderLocalYmd(order)
-    const sd = ymdComparable(shippedDate)
-    const s0 = ymdComparable(since)
-    const ex = endExclusive ? ymdComparable(endExclusive) : ''
-    if (!sd || !s0 || sd < s0) continue
-    if (ex && sd >= ex) continue
-    for (const item of order.items ?? []) {
-      let bc = lookupMapping(mappings, item.product_name ?? '', item.option).barcode || ''
-      if (!bc) {
-        const na = normStr(item.product_name ?? '')
-        const ov = normStr(extractOptVal(item.option))
-        const oo = normStr(item.option || '')
-        bc = abbrOptIdx[`${na}|||${ov}`] || abbrOptIdx[`${na}|||${oo}`] || abbrIdx[na] || ''
-      }
-      if (!bc && item.sku) bc = String(item.sku)
-      if (bc && myBcs.has(bc)) qty += Number(item.quantity) || 0
-    }
-  }
-  return qty
-}
 
 /* ─── API 헬퍼 (service role key 서버 API → RLS 완전 우회) ────── */
 const PM_API = '/api/pm-products'
@@ -1377,13 +1333,20 @@ export default function ProductsPage() {
     [extraCats, deletedCats]
   )
 
-  /** 판매중·삭제예정: 판매중 전환일(active_since) 이후 출고확정 누적 판매 수량(등록 1년 경과 후 색상 판단) */
+  /** 판매중·삭제예정: 판매중 전환일(active_since) 이후 출고확정 누적 판매 수량(등록 1년 경과 후 색상 판단).
+   *  출고 건마다 상품 전체를 다시 훑으면 화면이 멈추므로, 출고는 한 번만 바코드로 모은다. */
   const soldTotalSinceRegByProductId = useMemo(() => {
-    const shipped = loadShippedOrders()
-    const mappings = loadMappings()
+    const map: Record<string, number> = {}
+    if (products.length === 0) return map
+
     const normStr = (s: string) => s.replace(/\s/g, '').toLowerCase()
+    const extractOptVal = (opt?: string): string => {
+      if (!opt) return ''
+      return opt.split(',').map(s => { const e = s.indexOf('='); return e >= 0 ? s.slice(e + 1).trim() : s.trim() }).join(', ')
+    }
     const abbrOptIdx: Record<string, string> = {}
     const abbrIdx: Record<string, string> = {}
+    const sinceById = new Map<string, string>()
     for (const prod of products) {
       const abbr = normStr(prod.abbr || prod.name)
       for (const opt of prod.options ?? []) {
@@ -1391,14 +1354,51 @@ export default function ProductsPage() {
         abbrOptIdx[`${abbr}|||${normStr(opt.name)}`] = opt.barcode
         if (!abbrIdx[abbr]) abbrIdx[abbr] = opt.barcode
       }
+      if (prod.status !== 'active' && prod.status !== 'pending_delete') continue
+      const sinceRaw = ((prod.active_since ?? '').trim() || (prod.created_at ?? '').slice(0, 10)).trim()
+      sinceById.set(prod.id, ymdComparable(sinceRaw))
+      map[prod.id] = 0
     }
-    const map: Record<string, number> = {}
+
+    const shipped = loadShippedOrders()
+    const mappings = loadMappings()
+    const linesByBarcode = new Map<string, { ymd: string; qty: number }[]>()
+    for (const order of shipped) {
+      if (!isShippedOrderDelivered(order)) continue
+      const sd = ymdComparable(shippedOrderLocalYmd(order))
+      if (!sd) continue
+      for (const item of order.items ?? []) {
+        let bc = String(lookupMapping(mappings, item.product_name ?? '', item.option).barcode ?? '').trim()
+        if (!bc) {
+          const na = normStr(item.product_name ?? '')
+          const ov = normStr(extractOptVal(item.option))
+          const oo = normStr(item.option || '')
+          bc = abbrOptIdx[`${na}|||${ov}`] || abbrOptIdx[`${na}|||${oo}`] || abbrIdx[na] || ''
+        }
+        if (!bc && item.sku) bc = String(item.sku).trim()
+        if (!bc) continue
+        const qty = Number(item.quantity) || 0
+        if (!qty) continue
+        const bucket = linesByBarcode.get(bc)
+        if (bucket) bucket.push({ ymd: sd, qty })
+        else linesByBarcode.set(bc, [{ ymd: sd, qty }])
+      }
+    }
+
     for (const p of products) {
-      if (p.status !== 'active' && p.status !== 'pending_delete') continue
-      const sinceRaw = ((p.active_since ?? '').trim() || (p.created_at ?? '').slice(0, 10)).trim()
-      const sinceNorm = ymdComparable(sinceRaw)
-      if (!sinceNorm) { map[p.id] = 0; continue }
-      map[p.id] = shippedQtySinceForProduct(p, sinceNorm, null, shipped, mappings, abbrOptIdx, abbrIdx)
+      const since = sinceById.get(p.id)
+      if (since === undefined || !since) continue
+      let qty = 0
+      const seen = new Set<string>()
+      for (const opt of p.options ?? []) {
+        const bc = opt.barcode
+        if (!bc || seen.has(bc)) continue
+        seen.add(bc)
+        for (const line of linesByBarcode.get(bc) ?? []) {
+          if (line.ymd >= since) qty += line.qty
+        }
+      }
+      map[p.id] = qty
     }
     return map
   }, [products, shipAggTick])

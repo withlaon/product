@@ -567,6 +567,28 @@ function normMapText(s: string): string {
   return s.toLowerCase().replace(/[\s\-_,./()（）【】\[\]]/g, '')
 }
 
+type MappingIdxEntry = { npo: string; mapping: ProductMapping }
+const mappingLookupIndex = new WeakMap<object, Map<string, MappingIdxEntry[]>>()
+
+function mappingCandidates(mappings: MappingStore, nn: string): MappingIdxEntry[] {
+  let idx = mappingLookupIndex.get(mappings)
+  if (!idx) {
+    idx = new Map()
+    for (const [k, v] of Object.entries(mappings)) {
+      if (!v?.barcode) continue
+      const [pn, po] = splitMappingKey(k)
+      const key = normMapText(pn)
+      if (!key) continue
+      const entry = { npo: normMapText(po), mapping: v }
+      const arr = idx.get(key)
+      if (arr) arr.push(entry)
+      else idx.set(key, [entry])
+    }
+    mappingLookupIndex.set(mappings, idx)
+  }
+  return idx.get(nn) ?? []
+}
+
 /** 매핑 조회. 상품명·옵션 표기가 조금 달라도 바코드가 있는 매핑을 찾는다. */
 export function lookupMapping(mappings: MappingStore, product_name: string, option?: string): ProductMapping {
   const name = product_name ?? ''
@@ -580,18 +602,15 @@ export function lookupMapping(mappings: MappingStore, product_name: string, opti
   let best: ProductMapping | undefined
   let bestScore = 0
   if (nn) {
-    for (const [k, v] of Object.entries(mappings)) {
-      if (!v?.barcode) continue
-      const [pn, po] = splitMappingKey(k)
-      if (normMapText(pn) !== nn) continue
-      const npo = normMapText(po)
+    for (const c of mappingCandidates(mappings, nn)) {
+      const npo = c.npo
       let score = 1
       if (!no && !npo) score = 4
       else if (no && npo && npo === no) score = 5
       else if (no && npo && (no.includes(npo) || npo.includes(no))) score = 3
       else if (!no) score = 2
       else continue
-      if (score > bestScore) { best = v; bestScore = score }
+      if (score > bestScore) { best = c.mapping; bestScore = score }
     }
   }
   if (best) return best
