@@ -107,85 +107,22 @@ async function fetchPmProductsListForStock(): Promise<CachedProduct[]> {
   }
 }
 
-/** 현재고만 갱신 — full=1 로 옵션 이미지 등 보존 후 PATCH */
-async function patchStockChangesToServer(
-  stockChanges: Record<string, Record<number, number>>,
-): Promise<{ ok: boolean; errors: string[] }> {
-  const errors: string[] = []
-  for (const pid of Object.keys(stockChanges)) {
-    const changes = stockChanges[pid]
-    if (!changes || Object.keys(changes).length === 0) continue
-    try {
-      const res = await fetch(`/api/pm-products?id=${encodeURIComponent(pid)}&full=1`)
-      if (!res.ok) {
-        errors.push(`${pid}: 조회 ${res.status}`)
-        continue
-      }
-      const row = (await res.json()) as { options?: CachedOption[] }
-      const opts = Array.isArray(row?.options) ? row.options : []
-      const patched = opts.map((o, i) =>
-        i in changes ? { ...o, current_stock: Math.max(0, changes[i]!) } : o,
-      )
-      const patchRes = await fetch('/api/pm-products', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: pid, options: patched }),
-      })
-      if (!patchRes.ok) {
-        const txt = await patchRes.text().catch(() => '')
-        errors.push(`${pid}: 저장 ${patchRes.status} ${txt.slice(0, 80)}`)
-      }
-    } catch (e) {
-      errors.push(`${pid}: ${e instanceof Error ? e.message : String(e)}`)
-    }
+/** 출고내역에 적힌 수량. 상품이 여러 줄이면 합산하고, 수량이 2면 재고도 2를 뺀다. */
+function orderShipQty(order: ShippedOrder): number {
+  let sum = 0
+  for (const it of order.items ?? []) {
+    const n = Number(it?.quantity)
+    if (Number.isFinite(n) && n > 0) sum += n
   }
-  return { ok: errors.length === 0, errors }
-}
-
-/** 출고 건 수량만큼 현재고 차감 (상품 목록은 API에서 받은 배열 기준) */
-function runStockDeductionForOrders(orders: ShippedOrder[], products: CachedProduct[]) {
-  const currentMappings = loadMappings()
-  const stockChanges: Record<string, Record<number, number>> = {}
-  const notFound: string[] = []
-  const stockAppliedIds = new Set<string>()
-
-  for (const order of orders) {
-    const item = order.items[0]
-    if (!item) continue
-    const barcode = resolveMappedBarcode(currentMappings, item)
-    const bcNorm = barcode.trim()
-    if (!bcNorm) { notFound.push(item.product_name ?? '?'); continue }
-    let found = false
-    for (const product of products) {
-      product.options.forEach((opt, i) => {
-        if ((opt.barcode ?? '').trim() === bcNorm && !found) {
-          found = true
-          const cur = opt.current_stock !== undefined
-            ? opt.current_stock
-            : Math.max(0, (opt.received ?? 0) - (opt.sold ?? 0))
-          const qty = item.quantity ?? 1
-          if (!stockChanges[product.id]) stockChanges[product.id] = {}
-          stockChanges[product.id][i] = (stockChanges[product.id][i] ?? cur) - qty
-        }
-      })
-    }
-    if (found) stockAppliedIds.add(order.id)
-    else notFound.push(item.product_name ?? '?')
-  }
-
-  const updatedProducts = products.map(p => {
-    const changes = stockChanges[p.id]
-    if (!changes) return p
-    return { ...p, options: p.options.map((o, i) => i in changes ? { ...o, current_stock: Math.max(0, changes[i]!) } : o) }
-  })
-
-  return { stockChanges, updatedProducts, notFound, stockAppliedIds }
+  return sum > 0 ? sum : 1
 }
 
 function optionCurrentStock(opt: CachedOption): number {
-  return opt.current_stock !== undefined
-    ? opt.current_stock
-    : Math.max(0, (opt.received ?? 0) - (opt.sold ?? 0))
+  const current = Number(opt.current_stock)
+  if (opt.current_stock !== undefined && opt.current_stock !== null && Number.isFinite(current)) return current
+  const received = Number(opt.received)
+  const sold = Number(opt.sold)
+  return Math.max(0, (Number.isFinite(received) ? received : 0) - (Number.isFinite(sold) ? sold : 0))
 }
 
 function findFirstOptionByBarcode(products: CachedProduct[], barcode: string): { productId: string; index: number; stock: number } | null {
@@ -217,47 +154,110 @@ async function moveAppliedStockBetweenBarcodes(
   if (to && !newHit) return 'new-missing'
   if (oldHit && newHit && oldHit.productId === newHit.productId && oldHit.index === newHit.index) return 'ok'
 
-  const stockChanges: Record<string, Record<number, number>> = {}
-  const writeStock = (hit: { productId: string; index: number; stock: number }, next: number) => {
-    if (!stockChanges[hit.productId]) stockChanges[hit.productId] = {}
-    stockChanges[hit.productId][hit.index] = next
-  }
-  if (oldHit) {
-    const base = stockChanges[oldHit.productId]?.[oldHit.index] ?? oldHit.stock
-    writeStock(oldHit, base + qty)
-  }
-  if (newHit) {
-    const base = stockChanges[newHit.productId]?.[newHit.index] ?? newHit.stock
-    writeStock(newHit, Math.max(0, base - qty))
-  }
-  if (Object.keys(stockChanges).length === 0) return from && !oldHit ? 'old-missing' : 'ok'
+  const lines: { productId: string; barcode: string; delta: number }[] = []
+  if (oldHit) lines.push({ productId: oldHit.productId, barcode: from, delta: qty })
+  if (newHit) lines.push({ productId: newHit.productId, barcode: to, delta: -qty })
+  if (lines.length === 0) return from && !oldHit ? 'old-missing' : 'ok'
 
-  const sameProduct = oldHit && newHit && oldHit.productId === newHit.productId
-  if (sameProduct || !oldHit || !newHit) {
-    const patchResult = await patchStockChangesToServer(stockChanges)
-    if (!patchResult.ok) return 'patch-fail'
-  } else {
-    const restored = await patchStockChangesToServer({ [oldHit.productId]: stockChanges[oldHit.productId] })
-    if (!restored.ok) return 'patch-fail'
-    const deducted = await patchStockChangesToServer({ [newHit.productId]: stockChanges[newHit.productId] })
-    if (!deducted.ok) {
-      await patchStockChangesToServer({ [oldHit.productId]: { [oldHit.index]: oldHit.stock } })
-      return 'patch-fail'
-    }
-  }
-
-  const updatedProducts = products.map(p => {
-    const changes = stockChanges[p.id]
-    if (!changes) return p
-    return {
-      ...p,
-      options: p.options.map((o, i) => (i in changes ? { ...o, current_stock: changes[i]! } : o)),
-    }
-  })
-  saveCachedProducts(updatedProducts)
+  const committed = await commitBarcodeStockDeltas(lines)
+  if (!committed.ok) return 'patch-fail'
+  saveCachedProducts(paintCacheStocks(products, committed.applied))
   broadcastPmProductsCacheSync()
   if (from && !oldHit) return 'old-missing'
   return 'ok'
+}
+
+async function commitBarcodeStockDeltas(lines: { productId: string; barcode: string; delta: number }[]) {
+  if (lines.length === 0) return { ok: true, errors: [] as string[], applied: [] as { productId: string; barcode: string; newStock: number }[] }
+  try {
+    const res = await fetch('/api/pm-ship-stock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lines }),
+    })
+    const json = await res.json().catch(() => ({})) as {
+      ok?: boolean
+      applied?: { productId: string; barcode: string; newStock: number }[]
+      errors?: string[]
+    }
+    const errors = json.errors ?? (res.ok ? [] : [`HTTP ${res.status}`])
+    return { ok: res.ok && errors.length === 0, errors, applied: json.applied ?? [] }
+  } catch (e) {
+    return { ok: false, errors: [e instanceof Error ? e.message : String(e)], applied: [] as { productId: string; barcode: string; newStock: number }[] }
+  }
+}
+
+function collectStockAlert(products: CachedProduct[], appliedBarcodes: Set<string>, lowMax: number) {
+  const zeroItems: { productName: string; optionName: string; barcode: string; stock: number }[] = []
+  const lowItems: { productName: string; optionName: string; barcode: string; stock: number }[] = []
+  const seen = new Set<string>()
+  for (const p of products) {
+    for (const opt of p.options ?? []) {
+      const bc = (opt.barcode ?? '').trim()
+      const key = bc.toLowerCase()
+      if (!bc || !appliedBarcodes.has(key) || seen.has(key)) continue
+      seen.add(key)
+      const stock = optionCurrentStock(opt)
+      const row = {
+        productName: p.name ?? p.abbr ?? p.id,
+        optionName: String(opt.korean_name ?? opt.name ?? ''),
+        barcode: bc,
+        stock,
+      }
+      if (stock === 0) zeroItems.push(row)
+      else if (stock > 0 && stock <= lowMax) lowItems.push(row)
+    }
+  }
+  return { zeroItems, lowItems }
+}
+
+function paintCacheStocks(
+  products: CachedProduct[],
+  applied: { barcode: string; newStock: number }[],
+): CachedProduct[] {
+  const left = new Map<string, number>()
+  for (const row of applied) left.set(row.barcode.trim().toLowerCase(), row.newStock)
+  return products.map(p => ({
+    ...p,
+    options: (p.options ?? []).map(o => {
+      const key = (o.barcode ?? '').trim().toLowerCase()
+      if (!left.has(key)) return o
+      const next = left.get(key)!
+      left.delete(key)
+      return { ...o, current_stock: next }
+    }),
+  }))
+}
+
+/** 출고확정·재고 재반영: 바코드 상품의 DB 현재고에서 출고 수량을 뺀다. */
+async function applyShippedQtyDeduction(orders: ShippedOrder[], products: CachedProduct[]) {
+  const maps = loadMappings()
+  const lines: { productId: string; barcode: string; delta: number }[] = []
+  const notFound: string[] = []
+  const barcodeByOrder = new Map<string, string>()
+  for (const order of orders) {
+    const item = order.items?.[0]
+    const bc = resolveMappedBarcode(maps, item ?? {}).trim()
+    if (!bc) { notFound.push(item?.product_name ?? '?'); continue }
+    const hit = findFirstOptionByBarcode(products, bc)
+    if (!hit) { notFound.push(item?.product_name ?? '?'); continue }
+    lines.push({ productId: hit.productId, barcode: bc, delta: -orderShipQty(order) })
+    barcodeByOrder.set(order.id, bc)
+  }
+  const committed = await commitBarcodeStockDeltas(lines)
+  const appliedBc = new Set(committed.applied.map(a => a.barcode.trim().toLowerCase()))
+  const stockAppliedIds = new Set<string>()
+  for (const [id, bc] of barcodeByOrder) {
+    if (appliedBc.has(bc.toLowerCase())) stockAppliedIds.add(id)
+    else notFound.push(orders.find(o => o.id === id)?.items?.[0]?.product_name ?? '?')
+  }
+  return {
+    updatedProducts: paintCacheStocks(products, committed.applied),
+    notFound,
+    stockAppliedIds,
+    errors: committed.errors,
+    appliedBarcodes: appliedBc,
+  }
 }
 
 /* ─── 바코드 자동매칭 (lib/orders.ts 공용 로직 사용) ───────── */
@@ -513,21 +513,19 @@ export default function ShippingHistoryPage() {
         }
         const products = await fetchPmProductsListForStock()
         if (products.length === 0) return
-        const { stockChanges, updatedProducts, stockAppliedIds } = runStockDeductionForOrders(backlog, products)
-        if (Object.keys(stockChanges).length === 0) {
-          localStorage.setItem(KEY, 'done')
+        const deducted = await applyShippedQtyDeduction(backlog, products)
+        if (deducted.stockAppliedIds.size === 0) {
+          if (deducted.errors.length === 0) localStorage.setItem(KEY, 'done')
           return
         }
-        const patchResult = await patchStockChangesToServer(stockChanges)
-        if (!patchResult.ok) return
-        saveCachedProducts(updatedProducts)
+        saveCachedProducts(deducted.updatedProducts)
         const idSet = new Set(backlog.map(o => o.id))
         const merged = all.map(o =>
-          idSet.has(o.id) && stockAppliedIds.has(o.id) ? { ...o, stock_applied: true } : o,
+          idSet.has(o.id) && deducted.stockAppliedIds.has(o.id) ? { ...o, stock_applied: true } : o,
         )
         saveShippedOrders(merged)
         broadcastPmProductsCacheSync()
-        localStorage.setItem(KEY, 'done')
+        if (deducted.errors.length === 0) localStorage.setItem(KEY, 'done')
         setShipped(merged.filter(isVisibleInShippingHistory))
       } catch { /* ignore */ }
     })()
@@ -752,13 +750,11 @@ export default function ShippingHistoryPage() {
         alert('상품 목록을 불러올 수 없습니다. 네트워크를 확인하거나 상품관리 탭에서 목록을 연 뒤 다시 시도해 주세요.')
         return
       }
-      const { stockChanges, updatedProducts, notFound, stockAppliedIds } = runStockDeductionForOrders(toConfirm, products)
-
-      saveCachedProducts(updatedProducts)
-      const patchResult = await patchStockChangesToServer(stockChanges)
-      if (!patchResult.ok) {
+      const deducted = await applyShippedQtyDeduction(toConfirm, products)
+      saveCachedProducts(deducted.updatedProducts)
+      if (deducted.errors.length > 0) {
         alert(
-          `출고는 확정했으나 일부 상품의 DB 현재고 반영에 실패했습니다.\n${patchResult.errors.slice(0, 5).join('\n')}`,
+          `출고는 확정했으나 일부 상품의 DB 현재고 반영에 실패했습니다.\n${deducted.errors.slice(0, 5).join('\n')}`,
         )
       }
       broadcastPmProductsCacheSync()
@@ -769,7 +765,7 @@ export default function ShippingHistoryPage() {
           ? {
               ...o,
               status: 'delivered' as const,
-              stock_applied: stockAppliedIds.has(o.id),
+              stock_applied: deducted.stockAppliedIds.has(o.id),
               shipped_at: new Date().toISOString(),
             }
           : o
@@ -779,29 +775,12 @@ export default function ShippingHistoryPage() {
       setChecked(new Set())
 
       /* ── 재고현황 수집 (0개·부족 상품) ── */
-      const zeroItems: StockResultItem[] = []
-      const lowItems:  StockResultItem[] = []
-      updatedProducts.forEach(p => {
-        const changes = stockChanges[p.id]
-        if (!changes) return
-        p.options.forEach((opt, i) => {
-          if (!(i in changes)) return
-          const stock = opt.current_stock ?? 0
-          const row: StockResultItem = {
-            productName: p.name ?? p.abbr ?? p.id,
-            optionName : opt.korean_name ?? opt.name ?? '',
-            barcode    : opt.barcode ?? '',
-            stock,
-          }
-          if (stock === 0)                                  zeroItems.push(row)
-          else if (stock > 0 && stock <= LOW_STOCK_THRESHOLD) lowItems.push(row)
-        })
-      })
+      const { zeroItems, lowItems } = collectStockAlert(deducted.updatedProducts, deducted.appliedBarcodes, LOW_STOCK_THRESHOLD)
       setStockResultData({
         confirmedCount: toConfirm.length,
         zeroItems,
         lowItems,
-        notFoundNames : [...new Set(notFound)],
+        notFoundNames : [...new Set(deducted.notFound)],
       })
       setStockResultModal(true)
     } finally {
@@ -830,12 +809,10 @@ export default function ShippingHistoryPage() {
         alert('상품 목록을 불러올 수 없습니다. 다시 시도해 주세요.')
         return
       }
-      const { stockChanges, updatedProducts, notFound, stockAppliedIds } = runStockDeductionForOrders(targets, products)
-
-      saveCachedProducts(updatedProducts)
-      const patchResult = await patchStockChangesToServer(stockChanges)
-      if (!patchResult.ok) {
-        alert(`DB 현재고 반영 실패:\n${patchResult.errors.slice(0, 5).join('\n')}`)
+      const deducted = await applyShippedQtyDeduction(targets, products)
+      saveCachedProducts(deducted.updatedProducts)
+      if (deducted.errors.length > 0) {
+        alert(`DB 현재고 반영 실패:\n${deducted.errors.slice(0, 5).join('\n')}`)
       }
       broadcastPmProductsCacheSync()
 
@@ -844,7 +821,7 @@ export default function ShippingHistoryPage() {
       const targetIds      = new Set(targets.map(o => o.id))
       const updatedShipped = all.map(o =>
         targetIds.has(o.id)
-          ? { ...o, stock_applied: stockAppliedIds.has(o.id) }
+          ? { ...o, stock_applied: deducted.stockAppliedIds.has(o.id) }
           : o
       )
       saveShippedOrders(updatedShipped)
@@ -852,29 +829,12 @@ export default function ShippingHistoryPage() {
       setChecked(new Set())
 
       /* 재고현황 결과 팝업 */
-      const zeroItems: StockResultItem[] = []
-      const lowItems:  StockResultItem[] = []
-      updatedProducts.forEach(p => {
-        const changes = stockChanges[p.id]
-        if (!changes) return
-        p.options.forEach((opt, i) => {
-          if (!(i in changes)) return
-          const stock = opt.current_stock ?? 0
-          const row: StockResultItem = {
-            productName: p.name ?? p.abbr ?? p.id,
-            optionName : opt.korean_name ?? opt.name ?? '',
-            barcode    : opt.barcode ?? '',
-            stock,
-          }
-          if (stock === 0)                                      zeroItems.push(row)
-          else if (stock > 0 && stock <= LOW_STOCK_THRESHOLD)  lowItems.push(row)
-        })
-      })
+      const { zeroItems, lowItems } = collectStockAlert(deducted.updatedProducts, deducted.appliedBarcodes, LOW_STOCK_THRESHOLD)
       setStockResultData({
         confirmedCount: targets.length,
         zeroItems,
         lowItems,
-        notFoundNames: [...new Set(notFound)],
+        notFoundNames: [...new Set(deducted.notFound)],
       })
       setStockResultModal(true)
     } finally {
