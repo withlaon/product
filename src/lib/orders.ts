@@ -344,13 +344,21 @@ if (typeof window !== 'undefined') {
   window.addEventListener('pm_live_applied', (e: Event) => {
     const key = (e as CustomEvent<{ key?: string }>).detail?.key
     if (key === 'pm_invoice_queue_v1') {
-      const local = readInvoiceLocal()
-      if (local.length > 0 || invoiceMemory == null) {
-        invoiceMemory = local
-        invoiceReady = true
-        void idbSet('pm_invoice_queue_v1', local).catch(() => undefined)
+      const payload = (e as CustomEvent<{ payload?: string }>).detail?.payload
+      let list: Order[] | null = null
+      if (payload) {
+        try { list = JSON.parse(payload) as Order[] } catch { list = null }
       }
-      try { window.dispatchEvent(new CustomEvent('pm_invoice_queue_updated')) } catch { /* ignore */ }
+      if (!list) {
+        const local = readInvoiceLocal()
+        if (local.length > 0) list = local
+      }
+      if (list) {
+        invoiceMemory = list
+        invoiceReady = true
+        void idbSet('pm_invoice_queue_v1', list).catch(() => undefined)
+        try { window.dispatchEvent(new CustomEvent('pm_invoice_queue_updated')) } catch { /* ignore */ }
+      }
       return
     }
     if (key !== ORDERS_KEY) return

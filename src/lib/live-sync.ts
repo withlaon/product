@@ -49,7 +49,7 @@ function applyRemote(key: string, payload: string, updatedAt: string) {
   } catch { /* 용량 초과 시 이 키만 건너뜀 */ }
   applying = false
   try {
-    window.dispatchEvent(new CustomEvent('pm_live_applied', { detail: { key } }))
+    window.dispatchEvent(new CustomEvent('pm_live_applied', { detail: { key, payload } }))
     if (key.includes('mapping') || key.includes('mall_channels')) {
       window.dispatchEvent(new CustomEvent('pm_mapping_updated'))
     }
