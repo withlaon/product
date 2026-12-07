@@ -8,7 +8,7 @@ import {
   ChevronLeft, ChevronRight,
 } from 'lucide-react'
 import {
-  loadInvoiceQueue, removeInvoiceQueueByIds,
+  loadInvoiceQueue, hydrateInvoiceQueue, removeInvoiceQueueByIds,
   loadShippedOrders, upsertShippedOrders,
   loadMappings, lookupMapping, cjRecipientName,
   resolvePickInfo, comparePickLoca,
@@ -204,13 +204,23 @@ export default function InvoicePrintPage() {
 
   useEffect(() => {
     setOrders(loadInvoiceQueue())
+    let cancel = false
+    void hydrateInvoiceQueue().then(list => { if (!cancel) setOrders(list) })
     void hydrateShippedOrdersFromServer()
+    const refreshQueue = () => {
+      void hydrateInvoiceQueue().then(list => { if (!cancel) setOrders(list) })
+    }
     const onLive = (e: Event) => {
       const key = (e as CustomEvent<{ key?: string }>).detail?.key
-      if (key === 'pm_invoice_queue_v1' || key === 'pm_shipped_orders_v1') setOrders(loadInvoiceQueue())
+      if (key === 'pm_invoice_queue_v1' || key === 'pm_shipped_orders_v1') refreshQueue()
     }
     window.addEventListener('pm_live_applied', onLive)
-    return () => window.removeEventListener('pm_live_applied', onLive)
+    window.addEventListener('pm_invoice_queue_updated', refreshQueue)
+    return () => {
+      cancel = true
+      window.removeEventListener('pm_live_applied', onLive)
+      window.removeEventListener('pm_invoice_queue_updated', refreshQueue)
+    }
   }, [])
 
   const filtered = useMemo(() => {

@@ -1,6 +1,6 @@
 import { broadcastDashboardRefresh } from './dashboard-sync'
 import { canonicalMallDisplayName } from './mall-display-names'
-import { evacuateOrderRegRawSync, idbGet, idbSet, writeLocalOrders } from './local-quota'
+import { dropRegenerableCaches, evacuateOrderRegRawSync, idbGet, idbSet, writeLocalOrders } from './local-quota'
 import { scheduleLivePush } from './live-sync'
 
 /* ─── 출고내역 타입 ─────────────────────────────────────── */
@@ -343,6 +343,16 @@ if (typeof window !== 'undefined') {
   })
   window.addEventListener('pm_live_applied', (e: Event) => {
     const key = (e as CustomEvent<{ key?: string }>).detail?.key
+    if (key === 'pm_invoice_queue_v1') {
+      const local = readInvoiceLocal()
+      if (local.length > 0 || invoiceMemory == null) {
+        invoiceMemory = local
+        invoiceReady = true
+        void idbSet('pm_invoice_queue_v1', local).catch(() => undefined)
+      }
+      try { window.dispatchEvent(new CustomEvent('pm_invoice_queue_updated')) } catch { /* ignore */ }
+      return
+    }
     if (key !== ORDERS_KEY) return
     try {
       const raw = localStorage.getItem(ORDERS_KEY)
@@ -414,7 +424,11 @@ export function saveOrders(orders: Order[]) {
 /* ─── 송장출력/등록 대기 큐 (주문관리 → 송장출력/등록 이동용) ── */
 export const INVOICE_QUEUE_KEY = 'pm_invoice_queue_v1'
 
-export function loadInvoiceQueue(): Order[] {
+/** 하루 100건이 넘으면 localStorage(약 5MB)에 큐가 안 들어간다. 메모리가 즉시 기준이고 IndexedDB가 새로고침 이후 기준이다. */
+let invoiceMemory: Order[] | null = null
+let invoiceReady = false
+
+function readInvoiceLocal(): Order[] {
   try {
     const raw = localStorage.getItem(INVOICE_QUEUE_KEY)
     const list = raw ? (JSON.parse(raw) as Order[]) : []
@@ -422,29 +436,69 @@ export function loadInvoiceQueue(): Order[] {
   } catch { return [] }
 }
 
+export function loadInvoiceQueue(): Order[] {
+  if (invoiceReady && invoiceMemory) return invoiceMemory
+  const local = readInvoiceLocal()
+  if (!invoiceReady) invoiceMemory = local
+  return invoiceMemory ?? local
+}
+
+function persistInvoiceQueue(next: Order[]) {
+  invoiceMemory = next
+  invoiceReady = true
+  const json = JSON.stringify(next)
+  void idbSet(INVOICE_QUEUE_KEY, next).catch(() => undefined)
+  try {
+    localStorage.setItem(INVOICE_QUEUE_KEY, json)
+  } catch {
+    evacuateOrderRegRawSync()
+    dropRegenerableCaches()
+    if (writeLocalOrders(INVOICE_QUEUE_KEY, next) === 'fail') {
+      try { localStorage.removeItem(INVOICE_QUEUE_KEY) } catch { /* 전체 목록은 IndexedDB에 있다 */ }
+    }
+  }
+  scheduleLivePush(INVOICE_QUEUE_KEY, json)
+  try { window.dispatchEvent(new CustomEvent('pm_invoice_queue_updated')) } catch { /* ignore */ }
+  broadcastDashboardRefresh()
+}
+
+/** 새로고침 뒤 송장 대기 목록. 같은 화면에서 방금 넣은 목록이 있으면 그것을 유지한다. */
+export function hydrateInvoiceQueue(): Promise<Order[]> {
+  if (invoiceReady && invoiceMemory) return Promise.resolve(invoiceMemory)
+  return idbGet<Order[]>(INVOICE_QUEUE_KEY).then(fromIdb => {
+    if (invoiceReady && invoiceMemory) return invoiceMemory
+    if (fromIdb?.length) {
+      invoiceMemory = readWithLegacyRename(INVOICE_QUEUE_KEY, fromIdb)
+      invoiceReady = true
+      return invoiceMemory
+    }
+    invoiceReady = true
+    invoiceMemory = readInvoiceLocal()
+    return invoiceMemory
+  }).catch(() => {
+    invoiceReady = true
+    invoiceMemory = invoiceMemory ?? readInvoiceLocal()
+    return invoiceMemory
+  })
+}
+
 /** 송장 큐: id 기준 병합만. 큐에서 빼기는 removeInvoiceQueueByIds. */
 export function upsertInvoiceQueue(updates: Order[]) {
   if (updates.length === 0) return
-  try {
-    const prev = loadInvoiceQueue()
-    const upd  = new Map(updates.map(o => [o.id, o]))
-    const next: Order[] = prev.map(o => upd.get(o.id) ?? o)
-    for (const o of updates) {
-      if (!prev.some(p => p.id === o.id)) next.push(o)
-    }
-    localStorage.setItem(INVOICE_QUEUE_KEY, JSON.stringify(next))
-  } catch {}
-  broadcastDashboardRefresh()
+  const prev = loadInvoiceQueue()
+  const upd  = new Map(updates.map(o => [o.id, o]))
+  const next: Order[] = prev.map(o => upd.get(o.id) ?? o)
+  for (const o of updates) {
+    if (!prev.some(p => p.id === o.id)) next.push(o)
+  }
+  persistInvoiceQueue(next)
 }
 
 export function removeInvoiceQueueByIds(ids: string[]) {
   if (ids.length === 0) return
-  try {
-    const idSet = new Set(ids)
-    const prev = loadInvoiceQueue()
-    localStorage.setItem(INVOICE_QUEUE_KEY, JSON.stringify(prev.filter(o => !idSet.has(o.id))))
-  } catch {}
-  broadcastDashboardRefresh()
+  const idSet = new Set(ids)
+  const prev = loadInvoiceQueue()
+  persistInvoiceQueue(prev.filter(o => !idSet.has(o.id)))
 }
 
 /** @deprecated 호환용: upsertInvoiceQueue 와 동일 */
