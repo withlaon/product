@@ -37,12 +37,14 @@ interface CachedOption {
 }
 interface CachedProduct {
   id: string
+  code?: string
   name?: string
   abbr?: string
   options: CachedOption[]
 }
 
 interface BarcodeMeta {
+  productCode: string
   productName: string
   abbr: string
   optionLabel: string
@@ -115,6 +117,7 @@ function buildBarcodeIndex(products: CachedProduct[]) {
       if (!bc) continue
       valid.add(bc)
       meta[bc] = {
+        productCode: String(p.code ?? '').trim(),
         productName: p.name ?? p.abbr ?? '',
         abbr: p.abbr ?? '',
         optionLabel: String(o.korean_name ?? o.name ?? ''),
@@ -517,13 +520,14 @@ export default function SalesManagementPage() {
     if (periodTopRows.length === 0) return
     const rows = periodTopRows.map((row, i) => ({
       순위: i + 1,
+      상품코드: row.productCode || '',
       바코드: row.barcode,
       상품: row.productName || '',
       옵션: row.optionLabel || '',
       수량: row.qty,
     }))
     const ws = XLSX.utils.json_to_sheet(rows)
-    ws['!cols'] = [{ wch: 8 }, { wch: 20 }, { wch: 36 }, { wch: 28 }, { wch: 10 }]
+    ws['!cols'] = [{ wch: 8 }, { wch: 16 }, { wch: 20 }, { wch: 36 }, { wch: 28 }, { wch: 10 }]
     const wb = XLSX.utils.book_new()
     XLSX.utils.book_append_sheet(wb, ws, '인기상품')
     const mallPart = (mallFilter || '전체').replace(/[\\/:*?"<>|]/g, '_')
@@ -1009,7 +1013,7 @@ export default function SalesManagementPage() {
               <table style={tableStyle}>
                 <thead style={{ position: 'sticky', top: 0, background: '#f8fafc', zIndex: 1 }}>
                   <tr>
-                    {['#', '바코드', '상품', '옵션', '수량'].map(h => (
+                    {['#', '상품코드', '바코드', '상품', '옵션', '수량'].map(h => (
                       <th
                         key={h}
                         style={{
@@ -1030,6 +1034,7 @@ export default function SalesManagementPage() {
                   {periodTopRows.map((row, i) => (
                     <tr key={row.barcode} style={{ borderBottom: '1px solid #f8fafc' }}>
                       <td style={{ padding: '8px 10px', color: '#94a3b8', fontWeight: 800 }}>{i + 1}</td>
+                      <td style={{ padding: '8px 10px', fontSize: 11, fontWeight: 900, color: '#0f172a', letterSpacing: '0.02em' }}>{row.productCode || '—'}</td>
                       <td style={{ padding: '8px 10px', fontSize: 11, fontWeight: 900, color: '#000000', letterSpacing: '0.02em' }}>{row.barcode}</td>
                       <td style={{ padding: '8px 10px', fontWeight: 700, color: '#0f172a' }}>{row.productName || '—'}</td>
                       <td style={{ padding: '8px 10px', color: '#000000', fontSize: 13, fontWeight: 600 }}>{row.optionLabel || '—'}</td>
