@@ -12,7 +12,9 @@ import {
   ChevronRight,
   ChevronDown,
   ChevronUp,
+  Download,
 } from 'lucide-react'
+import * as XLSX from 'xlsx'
 import {
   loadShippedOrders,
   loadMappings,
@@ -72,6 +74,8 @@ function monthsRangeEndAt(ym: string, count: number): string[] {
 function yearMonthKeys(year: string): string[] {
   return Array.from({ length: 12 }, (_, i) => `${year}-${String(i + 1).padStart(2, '0')}`)
 }
+
+const PERIOD_TOP_LIMIT = 100
 
 function loadCachedProducts(): CachedProduct[] {
   try {
@@ -504,8 +508,28 @@ export default function SalesManagementPage() {
   }
 
   const centerTitle = mallFilter
-    ? `「${mallFilter}」 통합 인기 상품 TOP 20`
-    : '전체 쇼핑몰 통합 인기 상품 TOP 20'
+    ? `「${mallFilter}」 통합 인기 상품 TOP ${PERIOD_TOP_LIMIT}`
+    : `전체 쇼핑몰 통합 인기 상품 TOP ${PERIOD_TOP_LIMIT}`
+
+  const periodTopRows = topPeriod.slice(0, PERIOD_TOP_LIMIT)
+
+  const downloadPeriodTopExcel = () => {
+    if (periodTopRows.length === 0) return
+    const rows = periodTopRows.map((row, i) => ({
+      순위: i + 1,
+      바코드: row.barcode,
+      상품: row.productName || '',
+      옵션: row.optionLabel || '',
+      수량: row.qty,
+    }))
+    const ws = XLSX.utils.json_to_sheet(rows)
+    ws['!cols'] = [{ wch: 8 }, { wch: 20 }, { wch: 36 }, { wch: 28 }, { wch: 10 }]
+    const wb = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(wb, ws, '인기상품')
+    const mallPart = (mallFilter || '전체').replace(/[\\/:*?"<>|]/g, '_')
+    const periodPart = periodLabel.replace(/[\\/:*?"<>|]/g, '_')
+    XLSX.writeFile(wb, `통합인기상품_TOP${PERIOD_TOP_LIMIT}_${periodPart}_${mallPart}.xlsx`)
+  }
 
   return (
     <div style={{ maxWidth: 1480, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -743,7 +767,7 @@ export default function SalesManagementPage() {
 
       {/*
         ① 연동 쇼핑몰별 누적(좌, 세로 통합) | 월별 추세 2열 | ② 누적 TOP 20(우, 세로 통합)
-        그 아래(차트 2개 아래): 기간·필터 통합 인기 상품 TOP 20
+        그 아래(차트 2개 아래): 기간·필터 통합 인기 상품 TOP 100
       */}
       <div className="pm-sales-charts-band">
         {/* ① 왼쪽: 연동 쇼핑몰별 누적 인기 SKU */}
@@ -949,11 +973,35 @@ export default function SalesManagementPage() {
 
         {/* 기간·필터 통합 인기 상품 (차트 2개 바로 아래) */}
         <div className="pm-card pm-sales-period-top" style={{ padding: 0, overflow: 'hidden', minHeight: 0 }}>
-          <div style={{ padding: '10px 14px', borderBottom: '1px solid #f1f5f9', fontSize: 12, fontWeight: 800, color: '#0f172a' }}>
-            {centerTitle} · {periodLabel} · 바코드 기준
+          <div style={{ padding: '10px 14px', borderBottom: '1px solid #f1f5f9', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <div style={{ fontSize: 12, fontWeight: 800, color: '#0f172a' }}>
+              {centerTitle} · {periodLabel} · 바코드 기준
+            </div>
+            <button
+              type="button"
+              onClick={downloadPeriodTopExcel}
+              disabled={periodTopRows.length === 0}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '6px 10px',
+                borderRadius: 8,
+                border: '1px solid #bfdbfe',
+                background: periodTopRows.length === 0 ? '#f8fafc' : '#eff6ff',
+                color: periodTopRows.length === 0 ? '#94a3b8' : '#1d4ed8',
+                cursor: periodTopRows.length === 0 ? 'default' : 'pointer',
+                fontSize: 11,
+                fontWeight: 800,
+                flexShrink: 0,
+              }}
+            >
+              <Download size={13} />
+              엑셀 다운로드
+            </button>
           </div>
           <div style={{ maxHeight: 420, overflowY: 'auto' }}>
-            {topPeriod.length === 0 ? (
+            {periodTopRows.length === 0 ? (
               <p style={{ padding: 16, fontSize: 12, color: '#94a3b8', fontWeight: 600 }}>
                 해당 기간·조건의 출고확정 데이터가 없습니다.
               </p>
@@ -979,7 +1027,7 @@ export default function SalesManagementPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {topPeriod.slice(0, 20).map((row, i) => (
+                  {periodTopRows.map((row, i) => (
                     <tr key={row.barcode} style={{ borderBottom: '1px solid #f8fafc' }}>
                       <td style={{ padding: '8px 10px', color: '#94a3b8', fontWeight: 800 }}>{i + 1}</td>
                       <td style={{ padding: '8px 10px', fontSize: 11, fontWeight: 900, color: '#000000', letterSpacing: '0.02em' }}>{row.barcode}</td>
