@@ -8,9 +8,17 @@ import {
   AlertTriangle, Image as ImageIcon, Trash2,
 } from 'lucide-react'
 import { loadShippedOrders, loadMappings, lookupMapping, zeroSalePriceByTracking } from '@/lib/orders'
-import { broadcastDashboardRefresh } from '@/lib/dashboard-sync'
 import { isCsItemPending as isCsItemPendingShared } from '@/lib/cs-pending'
 import { mergeReturnDeduction } from '@/lib/product-delete-cascade'
+import {
+  CS_KEY,
+  CS_TOMBSTONE_KEY,
+  adoptLiveCs,
+  hydrateCs,
+  noteLiveTombstones,
+  persistCs,
+  removeCs,
+} from '@/lib/cs-store'
 
 /* ─── 타입 ──────────────────────────────────────────────────────── */
 type CsType   = 'return' | 'exchange'
@@ -112,14 +120,9 @@ function csListRowKey(row: CsListRow): string {
   return `${row.item.id}:${row.leg}`
 }
 
-/* ─── 로컬스토리지 헬퍼 ──────────────────────────────────────────── */
-const CS_KEY = 'pm_cs_v1'
-function loadCs(): CsItem[] {
-  try { const r = localStorage.getItem(CS_KEY); return r ? JSON.parse(r) : [] } catch { return [] }
-}
-function saveCs(items: CsItem[]) {
-  try { localStorage.setItem(CS_KEY, JSON.stringify(items)) } catch {}
-  broadcastDashboardRefresh()
+/* ─── 저장: IndexedDB + 브라우저 + 다른 컴퓨터. 삭제 전 접수는 유지 ── */
+function saveCs(items: CsItem[]): CsItem[] {
+  return persistCs(items) as unknown as CsItem[]
 }
 
 /* ─── 상품 캐시 헬퍼 ─────────────────────────────────────────────── */
@@ -548,18 +551,28 @@ export default function CsManagementPage() {
   }
 
   useEffect(() => {
-    const raw = loadCs()
-    const migrated = raw.map(migrateExchangeProcessedFields)
-    setItems(migrated)
-    try {
-      if (JSON.stringify(raw) !== JSON.stringify(migrated)) saveCs(migrated)
-    } catch { /* ignore */ }
+    let cancel = false
+    const publish = (list: CsItem[]) => {
+      const migrated = list.map(migrateExchangeProcessedFields)
+      if (!cancel) setItems(migrated)
+      if (JSON.stringify(list) !== JSON.stringify(migrated)) saveCs(migrated)
+    }
+    void hydrateCs().then(list => publish(list as unknown as CsItem[]))
     const onLive = (e: Event) => {
-      if ((e as CustomEvent<{ key?: string }>).detail?.key !== CS_KEY) return
-      setItems(loadCs())
+      const detail = (e as CustomEvent<{ key?: string; payload?: string }>).detail
+      if (!detail?.key) return
+      if (detail.key === CS_TOMBSTONE_KEY) {
+        publish(noteLiveTombstones(detail.payload ?? '') as unknown as CsItem[])
+        return
+      }
+      if (detail.key !== CS_KEY) return
+      publish(adoptLiveCs(detail.payload ?? '[]') as unknown as CsItem[])
     }
     window.addEventListener('pm_live_applied', onLive)
-    return () => window.removeEventListener('pm_live_applied', onLive)
+    return () => {
+      cancel = true
+      window.removeEventListener('pm_live_applied', onLive)
+    }
   }, [])
 
   /* ── 상품 캐시 실시간 워밍: 바코드→약어/옵션명 자동입력이 항상 최신 데이터를 쓰도록 보장 ── */
@@ -975,7 +988,7 @@ export default function CsManagementPage() {
         registered_at: nowIso(), status: 'pending',
       }
       const updated = [newItem, ...items]
-      saveCs(updated); setItems(updated)
+      setItems(saveCs(updated))
       setModal(null); setSaving(false)
       return
     }
@@ -995,7 +1008,7 @@ export default function CsManagementPage() {
       registered_at: nowIso(), status: 'pending',
     }
     const updated = [newItem, ...items]
-    saveCs(updated); setItems(updated)
+    setItems(saveCs(updated))
     setModal(null); setSaving(false)
     if (modal!.type === 'return') applyReturnSalePriceZero(newItem.tracking_number, newItem.barcode)
   }
@@ -1055,7 +1068,7 @@ export default function CsManagementPage() {
           }
         })
         const updated = [...newItems, ...items]
-        saveCs(updated); setItems(updated)
+        setItems(saveCs(updated))
         if (!isEx) {
           for (const it of newItems) applyReturnSalePriceZero(it.tracking_number, it.barcode)
         }
@@ -1177,7 +1190,7 @@ export default function CsManagementPage() {
         }
         return { ...i, ...patch }
       })
-      saveCs(updated); setItems(updated)
+      setItems(saveCs(updated))
     } finally { setProcessing(null) }
   }
 
@@ -1247,7 +1260,7 @@ export default function CsManagementPage() {
         }
         return next
       })
-      saveCs(updated); setItems(updated)
+      setItems(saveCs(updated))
       refreshProductsCacheLive().then(ok => { if (ok) setCacheNonce(n => n + 1) })
 
       if (failed.length > 0) {
@@ -1265,27 +1278,26 @@ export default function CsManagementPage() {
   /* ── 반송장번호 인라인 저장 ── */
   const handleReturnTrackingChange = (id: string, value: string) => {
     const updated = items.map(i => i.id === id ? { ...i, return_tracking_number: value } : i)
-    saveCs(updated); setItems(updated)
+    setItems(saveCs(updated))
   }
 
   const handleTrackingOutChange = (id: string, value: string) => {
     const updated = items.map(i => i.id === id ? { ...i, tracking_number_out: value } : i)
-    saveCs(updated); setItems(updated)
+    setItems(saveCs(updated))
   }
 
   /* ── 수정 저장 ── */
   const handleEditSave = () => {
     if (!editDraft) return
     const updated = items.map(i => i.id === editDraft.id ? editDraft : i)
-    saveCs(updated); setItems(updated)
+    setItems(saveCs(updated))
     setEditDraft(null)
   }
 
   /* ── 삭제 ── */
   const handleDelete = (id: string, label: string) => {
     if (!confirm(`[${label}] 항목을 삭제하시겠습니까?`)) return
-    const updated = items.filter(i => i.id !== id)
-    saveCs(updated); setItems(updated)
+    setItems(removeCs(items, id) as unknown as CsItem[])
   }
 
   /* ── 엑셀 템플릿 다운로드 ── */

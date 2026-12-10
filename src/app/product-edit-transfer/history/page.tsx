@@ -12,7 +12,8 @@ import {
 } from '@/lib/orders'
 import type { AutoMatchBarcodeResult } from '@/lib/orders'
 import type { ShippedOrder } from '@/lib/orders'
-import { broadcastDashboardRefresh, broadcastPmProductsCacheSync } from '@/lib/dashboard-sync'
+import { broadcastPmProductsCacheSync } from '@/lib/dashboard-sync'
+import { hydrateCs, persistCs } from '@/lib/cs-store'
 
 /* ─── CS 타입 & 헬퍼 ────────────────────────────────────── */
 type CsType   = 'return' | 'exchange'
@@ -31,15 +32,6 @@ interface CsItem {
   product_abbr_out?: string
   option_name_out?: string
 }
-const CS_KEY = 'pm_cs_v1'
-function loadCs(): CsItem[] {
-  try { const r = localStorage.getItem(CS_KEY); return r ? JSON.parse(r) : [] } catch { return [] }
-}
-function saveCs(items: CsItem[]) {
-  try { localStorage.setItem(CS_KEY, JSON.stringify(items)) } catch {}
-  broadcastDashboardRefresh()
-}
-
 /** 바코드로 상품 약어·옵션명·이미지 조회 */
 function overlayPmImage(productId: string, optIdx: number, base: string): string {
   const b = (base ?? '').trim()
@@ -666,7 +658,7 @@ export default function ShippingHistoryPage() {
     const targets = displayOrders.filter(o => checked.has(o.id))
     if (targets.length === 0) return
     const mappingsSnap = loadMappings()
-    const existing     = loadCs()
+    void hydrateCs().then(existing => {
     const newItems: CsItem[] = targets.map(o => {
       const item    = o.items[0]
       const barcode = resolveMappedBarcode(mappingsSnap, item ?? {}).trim()
@@ -691,10 +683,11 @@ export default function ShippingHistoryPage() {
       }
       return base
     })
-    saveCs([...newItems, ...existing])
+    persistCs([...newItems, ...existing])
     setCsModal(false)
     setChecked(new Set())
     alert(`${newItems.length}건이 CS접수(${csType === 'return' ? '반품' : '교환'})로 등록되었습니다.\nCS관리 탭에서 확인하세요.`)
+    })
   }
 
   /* 출고내역 엑셀 다운로드 */

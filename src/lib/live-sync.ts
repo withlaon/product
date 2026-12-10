@@ -1,3 +1,15 @@
+import { dropRegenerableCaches, evacuateOrderRegRawSync, idbSet } from './local-quota'
+import {
+  CS_KEY,
+  CS_TOMBSTONE_KEY,
+  csListSignature,
+  mergeCsPayload,
+  mergeTombstonePayload,
+  parseCsList,
+  parseTombstones,
+  tombstoneSignature,
+} from './cs-store'
+
 /** 브라우저에만 있던 주문·출고·매핑 등을 Supabase에 올리고, 다른 컴퓨터 변경을 받아 온다. */
 
 export const LIVE_KEYS = [
@@ -6,6 +18,7 @@ export const LIVE_KEYS = [
   'pm_invoice_queue_v1',
   'pm_product_mapping_v1',
   'pm_channel_mappings_v2',
+  'pm_cs_tombstones_v1',
   'pm_cs_v1',
   'pm_mall_channels_v5',
 ] as const
@@ -41,15 +54,49 @@ async function flush() {
   }
 }
 
+function readLocal(key: string): string | null {
+  try { return localStorage.getItem(key) } catch { return null }
+}
+
+function writeLocal(key: string, value: string): boolean {
+  try {
+    localStorage.setItem(key, value)
+    return true
+  } catch { /* 용량 초과 */ }
+  evacuateOrderRegRawSync()
+  dropRegenerableCaches()
+  try {
+    localStorage.setItem(key, value)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** CS 접수는 원격 목록으로 통째로 바꾸지 않고, 아직 삭제하지 않은 접수를 유지한 뒤 저장한다. */
+function mergeIncoming(key: string, payload: string): { stored: string; republish: boolean } {
+  if (key === CS_TOMBSTONE_KEY) {
+    const stored = mergeTombstonePayload(readLocal(key), payload)
+    return { stored, republish: tombstoneSignature(stored) !== tombstoneSignature(payload) }
+  }
+  if (key === CS_KEY) {
+    const stored = mergeCsPayload(readLocal(key), payload, readLocal(CS_TOMBSTONE_KEY))
+    const republish = csListSignature(stored) !== csListSignature(payload)
+    void idbSet(CS_KEY, { items: parseCsList(stored), tombstones: parseTombstones(readLocal(CS_TOMBSTONE_KEY)) }).catch(() => {})
+    return { stored, republish }
+  }
+  return { stored: payload, republish: false }
+}
+
 function applyRemote(key: string, payload: string, updatedAt: string) {
+  const merged = mergeIncoming(key, payload)
   applying = true
-  try {
-    localStorage.setItem(key, payload)
-    appliedAt[key] = updatedAt
-  } catch { /* 용량 초과 시 이 키만 건너뜀 */ }
+  const wrote = writeLocal(key, merged.stored)
+  if (wrote) appliedAt[key] = updatedAt
   applying = false
+  if (merged.republish) scheduleLivePush(key, merged.stored)
   try {
-    window.dispatchEvent(new CustomEvent('pm_live_applied', { detail: { key, payload } }))
+    window.dispatchEvent(new CustomEvent('pm_live_applied', { detail: { key, payload: merged.stored } }))
     if (key.includes('mapping') || key.includes('mall_channels')) {
       window.dispatchEvent(new CustomEvent('pm_mapping_updated'))
     }
