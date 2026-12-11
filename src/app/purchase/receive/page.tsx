@@ -11,6 +11,7 @@ import {
   apiFetchPurchases, apiInsertPurchase, apiUpdatePurchase, apiDeletePurchase,
 } from '../_shared'
 import { broadcastPmProductsCacheSync } from '@/lib/dashboard-sync'
+import { dropRegenerableCaches, evacuateOrderRegRawSync, idbGet, idbSet } from '@/lib/local-quota'
 import {
   Edit2, Trash2, X, Plus, PackagePlus, CheckCircle2,
   Upload, ChevronLeft, ChevronRight, Package, ChevronDown, ChevronUp,
@@ -80,8 +81,51 @@ function DayNav({ day, setDay }: { day: string; setDay: (d: string) => void }) {
   )
 }
 
-/* ── localStorage 키 ── */
+/* ── 입고확정 표시. 브라우저 저장이 가득 차도 입고 반영을 실패로 보이지 않게 한다. ── */
 const CONFIRMED_KEY = 'pm_receive_confirmed_v1'
+
+type ConfirmedDoc = { keys: string[]; updatedAt: string }
+
+function parseConfirmedRaw(raw: unknown): ConfirmedDoc {
+  if (Array.isArray(raw)) {
+    return { keys: raw.filter((x): x is string => typeof x === 'string'), updatedAt: '' }
+  }
+  if (raw && typeof raw === 'object' && Array.isArray((raw as ConfirmedDoc).keys)) {
+    const doc = raw as ConfirmedDoc
+    return {
+      keys: doc.keys.filter((x): x is string => typeof x === 'string'),
+      updatedAt: String(doc.updatedAt ?? ''),
+    }
+  }
+  return { keys: [], updatedAt: '' }
+}
+
+function readConfirmedLocal(): ConfirmedDoc {
+  if (typeof window === 'undefined') return { keys: [], updatedAt: '' }
+  try { return parseConfirmedRaw(JSON.parse(localStorage.getItem(CONFIRMED_KEY) || 'null')) }
+  catch { return { keys: [], updatedAt: '' } }
+}
+
+function pickConfirmed(local: ConfirmedDoc, idb: ConfirmedDoc | null): string[] {
+  if (!idb || (idb.keys.length === 0 && !idb.updatedAt)) return local.keys
+  if (!local.updatedAt && idb.updatedAt) return idb.keys
+  if (local.updatedAt && !idb.updatedAt) return local.keys
+  if (local.updatedAt && idb.updatedAt) return local.updatedAt >= idb.updatedAt ? local.keys : idb.keys
+  return [...new Set([...local.keys, ...idb.keys])]
+}
+
+function saveConfirmedKeys(keys: Set<string>) {
+  const doc: ConfirmedDoc = { keys: [...keys], updatedAt: new Date().toISOString() }
+  void idbSet(CONFIRMED_KEY, doc).catch(() => {})
+  const json = JSON.stringify(doc)
+  const write = () => {
+    try { localStorage.setItem(CONFIRMED_KEY, json); return true } catch { return false }
+  }
+  if (write()) return
+  evacuateOrderRegRawSync()
+  dropRegenerableCaches()
+  write()
+}
 
 /* ── 초기 폼 상태 ── */
 const EMPTY_FORM = () => ({
@@ -118,10 +162,8 @@ interface RcItemMerged {
   optImage:      string
 }
 
-function loadLocalSet(key: string): Set<string> {
-  if (typeof window === 'undefined') return new Set()
-  try { const r = localStorage.getItem(key); return r ? new Set(JSON.parse(r)) : new Set() }
-  catch { return new Set() }
+function loadLocalSet(): Set<string> {
+  return new Set(readConfirmedLocal().keys)
 }
 
 export default function ReceiveManagePage() {
@@ -136,7 +178,7 @@ export default function ReceiveManagePage() {
   const [selectedKeys,  setSelectedKeys]  = useState<Set<string>>(new Set())
 
   /* 확정된 아이템 키 */
-  const [confirmedKeys, setConfirmedKeys] = useState<Set<string>>(() => loadLocalSet(CONFIRMED_KEY))
+  const [confirmedKeys, setConfirmedKeys] = useState<Set<string>>(() => loadLocalSet())
 
   /* 입고 등록 모달 */
   const [isAdd, setIsAdd] = useState(false)
@@ -185,6 +227,17 @@ export default function ReceiveManagePage() {
     } catch { /* ignore */ }
   }, [])
   useEffect(() => { loadPurchases(); loadProducts() }, [loadPurchases, loadProducts])
+
+  useEffect(() => {
+    let cancel = false
+    void idbGet<unknown>(CONFIRMED_KEY).then(saved => {
+      if (cancel) return
+      const idb = saved == null ? null : parseConfirmedRaw(saved)
+      const keys = pickConfirmed(readConfirmedLocal(), idb)
+      setConfirmedKeys(new Set(keys))
+    })
+    return () => { cancel = true }
+  }, [])
 
   /* ── 상품관리탭 발주·입고 변경 → 미입고 내역 실시간 반영 ── */
   useEffect(() => {
@@ -442,7 +495,7 @@ export default function ReceiveManagePage() {
     const newKeys = new Set(confirmedKeys)
     for (const item of toConfirm) newKeys.add(`${item.purchaseId}|${item.itemIndex}`)
     setConfirmedKeys(newKeys)
-    localStorage.setItem(CONFIRMED_KEY, JSON.stringify([...newKeys]))
+    saveConfirmedKeys(newKeys)
 
     setSelectedKeys(new Set())
     if (!mergedDeltas.length) {
@@ -477,7 +530,7 @@ export default function ReceiveManagePage() {
         const newCK = new Set(confirmedKeys)
         newPurchase.items.forEach((_, idx) => newCK.add(`${newPurchase.id}|${idx}`))
         setConfirmedKeys(newCK)
-        try { localStorage.setItem(CONFIRMED_KEY, JSON.stringify([...newCK])) } catch { /* ignore */ }
+        saveConfirmedKeys(newCK)
       }
 
       const deltas: SyncDelta[] = confirmed.map((u, i) => ({
@@ -598,13 +651,13 @@ export default function ReceiveManagePage() {
       await apiDeletePurchase(purchase.id)
       const newCK = new Set([...confirmedKeys].filter(ck => !ck.startsWith(`${purchase.id}|`)))
       setConfirmedKeys(newCK)
-      try { localStorage.setItem(CONFIRMED_KEY, JSON.stringify([...newCK])) } catch { /* ignore */ }
+      saveConfirmedKeys(newCK)
     } else {
       await apiUpdatePurchase(purchase.id, { items: newItems })
       if (wasConfirmed) {
         const newCK = new Set(confirmedKeys); newCK.delete(k)
         setConfirmedKeys(newCK)
-        try { localStorage.setItem(CONFIRMED_KEY, JSON.stringify([...newCK])) } catch { /* ignore */ }
+        saveConfirmedKeys(newCK)
       }
     }
 
@@ -649,7 +702,7 @@ export default function ReceiveManagePage() {
     await apiDeletePurchase(deletePurchase.id)
     const newCK = new Set([...confirmedKeys].filter(k => !k.startsWith(`${deletePurchase.id}|`)))
     setConfirmedKeys(newCK)
-    try { localStorage.setItem(CONFIRMED_KEY, JSON.stringify([...newCK])) } catch { /* ignore */ }
+    saveConfirmedKeys(newCK)
     localStorage.removeItem(CACHE_KEY)
     try {
       window.dispatchEvent(new CustomEvent('pm_products_cache_sync'))
@@ -698,7 +751,7 @@ export default function ReceiveManagePage() {
     const purgeIds = new Set(rcPurchases.map(p => p.id))
     const newCK = new Set([...confirmedKeys].filter(k => !purgeIds.has(k.split('|')[0])))
     setConfirmedKeys(newCK)
-    try { localStorage.setItem(CONFIRMED_KEY, JSON.stringify([...newCK])) } catch { /* ignore */ }
+    saveConfirmedKeys(newCK)
     localStorage.removeItem(CACHE_KEY)
     try {
       window.dispatchEvent(new CustomEvent('pm_products_cache_sync'))
