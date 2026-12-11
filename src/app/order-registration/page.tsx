@@ -290,27 +290,46 @@ export function loadAllDayData(mall: string): DayData[] {
   return result
 }
 
+function longerList<T>(a?: T[] | null, b?: T[] | null): T[] | undefined {
+  const al = a?.length ?? 0
+  const bl = b?.length ?? 0
+  if (!al && !bl) return undefined
+  return al >= bl ? (a ?? undefined) : (b ?? undefined)
+}
+
+/** localStorage가 지워진 날짜도 IndexedDB의 원본 시트(toss_raw_aoa)를 잃지 않게 합친다. */
+function mergeDayRecord(local: DayData | undefined, stored: (DayData & DayRawPayload) | undefined, key: string, mall: string): DayData | null {
+  if (!local && !stored) return null
+  const prefix = `order_reg_v1_${mall}_`
+  const date = local?.date || stored?.date || (key.startsWith(prefix) ? key.slice(prefix.length) : '')
+  const orders = longerList(stored?.orders, local?.orders) ?? []
+  const raw_rows = longerList(stored?.raw_rows, local?.raw_rows)
+  const toss_raw_aoa = longerList(stored?.toss_raw_aoa, local?.toss_raw_aoa)
+  if (!orders.length && !raw_rows?.length && !toss_raw_aoa?.length) return null
+  const uploaded = [stored?.uploaded_at, local?.uploaded_at].filter((v): v is string => !!v).sort()
+  return {
+    mall: stored?.mall || local?.mall || mall,
+    date,
+    orders,
+    raw_rows,
+    toss_raw_aoa,
+    toss_sheet_name: stored?.toss_sheet_name || local?.toss_sheet_name,
+    toss_row1_value: stored?.toss_row1_value ?? local?.toss_row1_value,
+    uploaded_at: uploaded[uploaded.length - 1] ?? local?.uploaded_at ?? stored?.uploaded_at ?? '',
+  }
+}
+
 /** 송장 파일 재생성용. IndexedDB에 둔 전체 주문서·원본 엑셀을 localStorage 목록과 합친다. */
 export async function loadAllDayDataWithRaw(mall: string): Promise<DayData[]> {
   const days = loadAllDayData(mall)
   const byKey = new Map(days.map(day => [storageKey(day.mall || mall, day.date), day]))
   const prefix = `order_reg_v1_${mall}_`
   const idx = (await idbGet<string[]>(DAY_INDEX_KEY)) ?? []
-  await Promise.all(idx.filter(key => key.startsWith(prefix)).map(async key => {
-    const fromIdb = await idbGet<DayData | DayRawPayload>(key)
-    if (!fromIdb) return
-    const cur = byKey.get(key)
-    const stored = fromIdb as DayData
-    if (stored.orders?.length && (!cur || stored.orders.length >= (cur.orders?.length ?? 0))) {
-      byKey.set(key, { ...(cur ?? stored), ...stored })
-      return
-    }
-    if (!cur) return
-    const extra = fromIdb as DayRawPayload
-    if (!cur.raw_rows?.length && extra.raw_rows?.length) cur.raw_rows = extra.raw_rows
-    if (!cur.toss_raw_aoa?.length && extra.toss_raw_aoa?.length) cur.toss_raw_aoa = extra.toss_raw_aoa
-    if (!cur.toss_sheet_name && extra.toss_sheet_name) cur.toss_sheet_name = extra.toss_sheet_name
-    if (cur.toss_row1_value == null && extra.toss_row1_value != null) cur.toss_row1_value = extra.toss_row1_value
+  const keys = new Set<string>([...byKey.keys(), ...idx.filter(key => key.startsWith(prefix))])
+  await Promise.all([...keys].map(async key => {
+    const fromIdb = await idbGet<DayData & DayRawPayload>(key)
+    const merged = mergeDayRecord(byKey.get(key), fromIdb, key, mall)
+    if (merged) byKey.set(key, merged)
   }))
   return [...byKey.values()]
 }
@@ -1158,10 +1177,12 @@ export default function OrderRegistrationPage() {
         let tossRow1Value: string | undefined
 
         if (isTossShopping) {
-          tossSheetName = wb.SheetNames[0] || '주문내역'
-          tossRawAoa = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' }) as unknown[][]
-          // A1:AD1 병합셀의 안내문 텍스트 별도 보존
-          tossRow1Value = String(ws['A1']?.v ?? '')
+          // 날짜 셀을 Date로 바꾸지 않아 주문일시 등 엑셀 일련번호가 송장 파일에 그대로 남게 한다.
+          const tossWb = XLSX.read(ev.target?.result, { type: 'array', cellDates: false })
+          const tossWs = tossWb.Sheets[tossWb.SheetNames[0]]
+          tossSheetName = tossWb.SheetNames[0] || '주문내역'
+          tossRawAoa = XLSX.utils.sheet_to_json(tossWs, { header: 1, defval: '', raw: true }) as unknown[][]
+          tossRow1Value = String(tossWs['A1']?.v ?? '')
           if (tossRawAoa.length < 2) {
             setImportMsg({ text: '토스쇼핑 주문배송관리 양식: 헤더 행이 없습니다. 올바른 주문배송관리 엑셀 파일인지 확인해주세요.', ok: false })
             setImporting(false)
@@ -1207,6 +1228,7 @@ export default function OrderRegistrationPage() {
             if (fileRef.current) fileRef.current.value = ''
             return
           }
+          const tossHeaderRow = (tossRawAoa[tossColHdrIdx] as unknown[]).map(c => String(c ?? '').trim())
           const tossColMap = buildTossColMap(tossRawAoa[tossColHdrIdx] as unknown[])
           const tossDataStart = tossColHdrIdx + 2
           const statusSeen = new Set<string>()
@@ -1232,7 +1254,14 @@ export default function OrderRegistrationPage() {
           const rowsToUse = strictRows.length > 0 ? strictRows : anyValidRows
           const usedFallback = strictRows.length === 0 && anyValidRows.length > 0
           for (const { line, i } of rowsToUse) {
-            orders.push(parseTossShoppingAoaRow(line, i, tossColMap))
+            const order = parseTossShoppingAoaRow(line, i, tossColMap)
+            // 날짜별 원본 시트가 지워져도 송장 파일을 다시 만들 수 있게 행 전체를 주문에 둔다.
+            order.extra_data = {
+              ...(order.extra_data ?? {}),
+              toss_header: tossHeaderRow,
+              toss_row: line.map(c => (c == null ? '' : c)),
+            }
+            orders.push(order)
             tossSyntheticRaw.push({
               주문번호: tossColMap.주문번호 >= 0 ? line[tossColMap.주문번호] : '',
               주문상품번호: tossColMap.주문상품번호 >= 0 ? line[tossColMap.주문상품번호] : '',

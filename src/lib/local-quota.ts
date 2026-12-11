@@ -78,7 +78,18 @@ export function evacuateOrderRegRawSync(skipKey?: string): void {
       toss_sheet_name: data.toss_sheet_name,
       toss_row1_value: data.toss_row1_value,
     }
-    void idbSet(k, payload)
+    // 기존 IndexedDB 주문 목록을 원본 시트만으로 덮어쓰지 않는다.
+    void (async () => {
+      const prev = await idbGet<DayRawPayload & { orders?: unknown[] }>(k)
+      const base = prev && typeof prev === 'object' ? prev : {}
+      await idbSet(k, {
+        ...base,
+        raw_rows: payload.raw_rows?.length ? payload.raw_rows : base.raw_rows,
+        toss_raw_aoa: payload.toss_raw_aoa?.length ? payload.toss_raw_aoa : base.toss_raw_aoa,
+        toss_sheet_name: payload.toss_sheet_name || base.toss_sheet_name,
+        toss_row1_value: payload.toss_row1_value ?? base.toss_row1_value,
+      })
+    })()
     delete data.raw_rows
     delete data.toss_raw_aoa
     try {
