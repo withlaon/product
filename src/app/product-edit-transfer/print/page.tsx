@@ -10,23 +10,11 @@ import {
 import {
   loadInvoiceQueue, hydrateInvoiceQueue, removeInvoiceQueueByIds,
   loadShippedOrders, upsertShippedOrders,
-  loadMappings, lookupMapping, cjRecipientName,
-  resolvePickInfo, comparePickLoca,
+  loadMappings, cjRecipientName,
+  resolvePickInfo, comparePickLoca, cjItemLabel, loadPickProducts,
   hydrateShippedOrdersFromServer,
 } from '@/lib/orders'
 import type { Order, ShippedOrder, MappingStore, PickProduct } from '@/lib/orders'
-
-/** [색상=베이지, 사이즈=FREE] → [베이지,FREE] 변환 */
-function formatOption(option: string): string {
-  if (!option) return ''
-  const inner = option.replace(/^\[|\]$/g, '').trim()
-  const parts = inner.split(',').map(part => {
-    const eq = part.indexOf('=')
-    return eq !== -1 ? part.slice(eq + 1).trim() : part.trim()
-  })
-  const result = parts.join(',')
-  return option.startsWith('[') ? `[${result}]` : result
-}
 
 function getToday() {
   const d = new Date()
@@ -385,13 +373,10 @@ export default function InvoicePrintPage() {
     if (targets.length === 0) return alert('다운로드할 주문이 없습니다.')
 
     const mappings = loadMappings()
+    const products = loadPickProducts()
     const rows = targets.map(o => {
-      const item    = o.items[0]
-      const pname   = item?.product_name ?? ''
-      const opt     = item?.option ?? ''
-      const m       = lookupMapping(mappings, pname, opt)
-      const abbr    = m.abbreviation || pname
-      const 품목명  = abbr + (opt ? formatOption(opt.startsWith('[') ? opt : `[${opt}]`) : '')
+      const item = o.items[0]
+      const 품목명 = cjItemLabel(mappings, item, products)
       return {
         '보내는분성명':           SENDER_NAME,
         '보내는분전화번호':       SENDER_PHONE,

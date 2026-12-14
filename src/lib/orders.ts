@@ -821,6 +821,68 @@ export function resolvePickInfo(
   return { abbreviation, loca, color, size }
 }
 
+/** 상품 캐시. { ts, data } 와 배열이 둘 다 저장되므로 다운로드 직전에도 둘 다 읽는다. */
+export function loadPickProducts(live?: PickProduct[]): PickProduct[] {
+  if (live && live.length > 0) return live
+  try {
+    const raw = localStorage.getItem('pm_products_cache_v1')
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as { data?: PickProduct[] } | PickProduct[]
+    if (Array.isArray(parsed)) return parsed
+    return Array.isArray(parsed?.data) ? parsed.data : []
+  } catch { return [] }
+}
+
+function cjPart(raw: string): string {
+  const t = String(raw ?? '').trim()
+  if (!t || /^(오늘출발|오늘\s*출발|\d+\s*개)$/.test(t)) return ''
+  return t
+}
+
+function isCjSize(raw: string): boolean {
+  const t = raw.trim()
+  return /^(xs|s|m|l|xl|xxl|2xl|3xl|4xl|xxxl|free|프리)$/i.test(t) || /^\d{2,3}$/.test(t)
+}
+
+function cjSize(raw: string): string {
+  const t = cjPart(raw)
+  if (!t) return ''
+  if (t === '프리' || /^free$/i.test(t)) return 'FREE'
+  if (isCjSize(t)) return t.toUpperCase()
+  return t
+}
+
+/**
+ * CJ 송장출력 품목명. 바코드로 찾은 상품의 약어와 색상·사이즈만 쓴다.
+ * 약어가 비어 있을 때만 주문 상품명으로 내려간다.
+ * 예) 170_빼꼼 토트 에코백[그린,FREE]
+ */
+export function cjItemLabel(
+  mappings: MappingStore,
+  item: { product_name?: string; sku?: string; option?: string } | undefined,
+  products: PickProduct[],
+): string {
+  if (!item) return ''
+  const info = resolvePickInfo(mappings, item, products)
+  let color = cjPart(info.color)
+  let size = cjSize(info.size)
+  const option = item.option ?? ''
+  if (!color) color = cjPart(extractColor(option))
+  if (!size) size = cjSize(extractSize(option))
+  if (color && /[,/]/.test(color)) {
+    const bits = color.split(/[,/]/).map(cjPart).filter(Boolean)
+    const sizeBit = bits.find(isCjSize)
+    const colorBit = bits.find(b => !isCjSize(b))
+    color = colorBit ?? ''
+    if (!size && sizeBit) size = cjSize(sizeBit)
+  }
+  if (color && size && color.toLowerCase() === size.toLowerCase()) color = ''
+  const parts = [color, size].filter(Boolean)
+  const abbr = info.abbreviation.trim()
+  if (!abbr) return parts.length ? `[${parts.join(',')}]` : ''
+  return parts.length ? `${abbr}[${parts.join(',')}]` : abbr
+}
+
 /** 피킹리스트 행 정렬: LOCA 오름차순(자연정렬), LOCA 미배정 항목은 맨 뒤로 */
 export function comparePickLoca(a: string, b: string): number {
   if (!a && !b) return 0
