@@ -2,6 +2,7 @@
 import { useState, useRef, useCallback } from 'react'
 import * as XLSX from 'xlsx'
 import { Upload, Download, Truck, X, CheckCircle2, Package } from 'lucide-react'
+import { unlockTossOrderFile } from '@/lib/toss-xlsx'
 
 /* ── 열 인덱스 (0-based, A=0) — 2026-04~ 신양식
    B=1  F=5  G=6  J=9  M=12  S=18  T=19  V=21  X=23 ── */
@@ -41,9 +42,10 @@ export default function TossShippingPage() {
     setFileName(file.name)
 
     const reader = new FileReader()
-    reader.onload = (ev) => {
+    reader.onload = async (ev) => {
       try {
-        const ab = ev.target?.result as ArrayBuffer
+        const raw = ev.target?.result as ArrayBuffer
+        const ab = await unlockTossOrderFile(raw)
         setOriginalFile(ab)
 
         const wb    = XLSX.read(ab, { type: 'array' })
@@ -77,7 +79,10 @@ export default function TossShippingPage() {
         setTrackingMap({})
       } catch (err) {
         console.error(err)
-        alert('파일 파싱 오류가 발생했습니다. 토스쇼핑 주문서 파일(.xlsx)인지 확인해 주세요.')
+        const message = err instanceof Error ? err.message : ''
+        alert(message.includes('암호')
+          ? message
+          : '파일 파싱 오류가 발생했습니다. 토스쇼핑 주문서 파일(.xlsx)인지 확인해 주세요.')
       } finally {
         if (fileInputRef.current) fileInputRef.current.value = ''
       }

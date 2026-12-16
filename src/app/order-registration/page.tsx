@@ -15,6 +15,7 @@ import {
 } from '@/lib/orders'
 import type { Order } from '@/lib/orders'
 import { evacuateOrderRegRawSync, idbGet, idbSet, dropRegenerableCaches, type DayRawPayload } from '@/lib/local-quota'
+import { unlockTossOrderFile } from '@/lib/toss-xlsx'
 
 /* ─── 쇼핑몰 정의 (지그재그 제외) ──────────────────────── */
 const MALLS = [
@@ -1159,11 +1160,13 @@ export default function OrderRegistrationPage() {
     const reader = new FileReader()
     reader.onload = async (ev) => {
       try {
-        const wb   = XLSX.read(ev.target?.result, { type: 'array', cellDates: true })
-        const ws   = wb.Sheets[wb.SheetNames[0]]
         const mallLabel      = MALLS.find(m => m.id === capturedMall)!.label
         const isMarketPlus   = capturedMall === 'marketplus'
         const isTossShopping = capturedMall === 'tossshopping'
+        let fileBytes = ev.target?.result as ArrayBuffer
+        if (isTossShopping) fileBytes = await unlockTossOrderFile(fileBytes)
+        const wb   = XLSX.read(fileBytes, { type: 'array', cellDates: true })
+        const ws   = wb.Sheets[wb.SheetNames[0]]
         const isAlways       = capturedMall === 'always'
         const isGSShop       = capturedMall === 'gsshop'
         const isJasonDeal    = capturedMall === 'jasondeal'
@@ -1178,7 +1181,7 @@ export default function OrderRegistrationPage() {
 
         if (isTossShopping) {
           // 날짜 셀을 Date로 바꾸지 않아 주문일시 등 엑셀 일련번호가 송장 파일에 그대로 남게 한다.
-          const tossWb = XLSX.read(ev.target?.result, { type: 'array', cellDates: false })
+          const tossWb = XLSX.read(fileBytes, { type: 'array', cellDates: false })
           const tossWs = tossWb.Sheets[tossWb.SheetNames[0]]
           tossSheetName = tossWb.SheetNames[0] || '주문내역'
           tossRawAoa = XLSX.utils.sheet_to_json(tossWs, { header: 1, defval: '', raw: true }) as unknown[][]
