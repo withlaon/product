@@ -12,6 +12,7 @@ import {
   type ShippedOrder, type MappingStore,
 } from '@/lib/orders'
 import { DASHBOARD_REFRESH_EVENT } from '@/lib/dashboard-sync'
+import { loadProductCategories } from '@/lib/product-categories'
 import {
   Purchase, PurchaseItem, PmProduct, PmOption, PurchaseStatus, DateMode,
   ST, isUnresolved,
@@ -164,14 +165,7 @@ function optTotalSold(o: PmOption): number {
 const CATS_STORAGE_KEY = 'pm_categories_v1'
 const INIT_EXTRA_CATS  = ['가방', '의류-상의', '의류-하의', '잡화']
 function loadCategoryOrder(): string[] {
-  try {
-    const raw = localStorage.getItem(CATS_STORAGE_KEY)
-    if (raw) {
-      const arr = JSON.parse(raw)
-      if (Array.isArray(arr) && arr.length > 0) return arr
-    }
-  } catch { /* ignore */ }
-  return INIT_EXTRA_CATS
+  return loadProductCategories(INIT_EXTRA_CATS)
 }
 const UNCATEGORIZED = '미분류'
 

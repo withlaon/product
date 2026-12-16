@@ -3,6 +3,7 @@ import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { supabase } from '@/lib/supabase'
 import { Printer, RefreshCw, Plus, ChevronDown, ChevronRight, Search, X } from 'lucide-react'
 import { normalizeLoca } from '@/lib/orders'
+import { loadProductCategories, renameProductCategory } from '@/lib/product-categories'
 
 /* ── 상수 ── */
 const CATS_STORAGE_KEY           = 'pm_categories_v1'
@@ -44,11 +45,7 @@ interface LocaGroup { prefix: string; items: string[] }
    동일한 규칙을 유지하기 위해 이 파일에서 별도 정의하지 않음 */
 
 function loadCats(): string[] {
-  if (typeof window === 'undefined') return INIT_EXTRA_CATS
-  try {
-    const r = localStorage.getItem(CATS_STORAGE_KEY)
-    return r ? (JSON.parse(r) as string[]) : INIT_EXTRA_CATS
-  } catch { return INIT_EXTRA_CATS }
+  return loadProductCategories(INIT_EXTRA_CATS)
 }
 
 function loadCachedProducts(): Product[] {
@@ -57,7 +54,11 @@ function loadCachedProducts(): Product[] {
     const raw = localStorage.getItem(PRODUCTS_CACHE_KEY)
     if (!raw) return []
     const parsed = JSON.parse(raw) as { data?: unknown }
-    return Array.isArray(parsed.data) ? (parsed.data as Product[]) : []
+    const list = Array.isArray(parsed.data) ? (parsed.data as Product[]) : []
+    return list.map(p => {
+      const category = renameProductCategory(p.category)
+      return category === p.category ? p : { ...p, category }
+    })
   } catch { return [] }
 }
 

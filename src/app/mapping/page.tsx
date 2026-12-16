@@ -6,6 +6,7 @@ import { Upload, RefreshCw, Link2, Trash2, CheckCircle2, AlertCircle, FileSpread
 import * as XLSX from 'xlsx'
 import { supabase } from '@/lib/supabase'
 import { Modal } from '@/components/ui/modal'
+import { loadProductCategories } from '@/lib/product-categories'
 
 const CHANNEL_STORAGE_KEY = 'pm_mall_channels_v5'
 
@@ -33,18 +34,10 @@ interface PmProduct {
 const MAPPING_KEY = 'pm_channel_mappings_v2'
 
 /* ── 상품관리탭 카테고리 목록(pm_categories_v1) — 쇼핑몰별 엑셀 다운로드의 카테고리 버튼에 사용 ── */
-const CATS_STORAGE_KEY = 'pm_categories_v1'
 const INIT_EXTRA_CATS  = ['가방', '의류-상의', '의류-하의', '잡화']
 const UNCATEGORIZED    = '미분류'
 function loadCategoryOrder(): string[] {
-  try {
-    const raw = localStorage.getItem(CATS_STORAGE_KEY)
-    if (raw) {
-      const arr = JSON.parse(raw)
-      if (Array.isArray(arr) && arr.length > 0) return arr
-    }
-  } catch { /* ignore */ }
-  return INIT_EXTRA_CATS
+  return loadProductCategories(INIT_EXTRA_CATS)
 }
 
 /** 엑셀 다운로드 1행: 상품관리탭 매핑창(쇼핑몰별 상품ID·상품명·TAG가·판매가)과 동일한 데이터 */

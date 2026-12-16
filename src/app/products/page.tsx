@@ -12,6 +12,7 @@ import {
   isShippedOrderDelivered, shippedOrderLocalYmd, ymdComparable,
 } from '@/lib/orders'
 import { archiveAmountsAndPurgeTracesForDeletedProduct, purgeDataByBarcodes } from '@/lib/product-delete-cascade'
+import { CATEGORY_RENAMES, migrateCategoryList, renameProductCategory } from '@/lib/product-categories'
 import { DASHBOARD_REFRESH_EVENT, broadcastPmProductsCacheSync } from '@/lib/dashboard-sync'
 import {
   Plus, Search, Download, Upload, Package, TrendingUp, AlertTriangle,
@@ -194,15 +195,9 @@ function loadSavedCats(): string[] | null {
 function saveCats(cats: string[]) {
   try { localStorage.setItem(CATS_STORAGE_KEY, JSON.stringify(cats)) } catch {}
 }
-/** "의류" 카테고리를 "의류-상의", "의류-하의"로 마이그레이션 */
+/** "의류" 분리와 카테고리 이름 변경을 탭 목록에 반영 */
 function migrateCats(cats: string[]): string[] {
-  if (!cats.includes('의류')) return cats
-  const result: string[] = []
-  for (const c of cats) {
-    if (c === '의류') { result.push('의류-상의', '의류-하의') }
-    else result.push(c)
-  }
-  return [...new Set(result)]
+  return migrateCategoryList(cats)
 }
 
 /* ─── 옵션 영문 코드 → 한글 색상명 매핑표 ─────────────────────── */
@@ -1137,10 +1132,17 @@ export default function ProductsPage() {
   /* ── 상품 로드 ── */
   useEffect(() => {
     const saved = loadSavedCats()
-    if (saved && saved.length > 0) setExtraCats(saved)
+    const savedCats = saved && saved.length > 0 ? migrateCats(saved) : null
+    if (savedCats) {
+      if (JSON.stringify(savedCats) !== JSON.stringify(saved)) saveCats(savedCats)
+      setExtraCats(savedCats)
+    }
 
     // 캐시가 있으면 즉시 표시 (SSR에선 localStorage 없으므로 useEffect에서 처리)
-    const anyCache = loadProductsAnyCached()
+    const anyCache = loadProductsAnyCached().map(p => {
+      const category = renameProductCategory(p.category)
+      return category === p.category ? p : { ...p, category }
+    })
     if (anyCache.length > 0) {
       setProducts(anyCache)
       setLoading(false)
@@ -1158,14 +1160,18 @@ export default function ProductsPage() {
       clearTimeout(safetyTimer)
       setIsRefreshing(false)
       if (loaded && loaded.length >= 0) {
-        setProducts(loaded)
+        const named = loaded.map(p => {
+          const category = renameProductCategory(p.category)
+          return category === p.category ? p : { ...p, category }
+        })
+        setProducts(named)
         setLoadError(false)
         setLoadErrorMsg('')
-        autoMarkSoldout(loaded)
-        try { localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify({ ts: Date.now(), data: loaded })) } catch {}
-        const dbCats = loaded.map((p: Product) => p.category).filter((c: string) => c && c !== '전체')
+        autoMarkSoldout(named)
+        try { localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify({ ts: Date.now(), data: named })) } catch {}
+        const dbCats = loaded.map((p: Product) => renameProductCategory(p.category)).filter((c: string) => c && c !== '전체')
         setExtraCats(prev => {
-          const base = saved && saved.length > 0 ? saved : INIT_EXTRA_CATS
+          const base = savedCats && savedCats.length > 0 ? savedCats : INIT_EXTRA_CATS
           const merged = migrateCats([...new Set([...base, ...dbCats])])
           saveCats(merged); return merged
         })
@@ -1430,6 +1436,49 @@ export default function ProductsPage() {
     })()
     return () => { cancelled = true }
   }, [products])
+
+  /* ── 카테고리 이름 변경: 탭과 상품 category 를 함께 맞춘다 ── */
+  useEffect(() => {
+    const MIGRATED_KEY = 'pm_cat_renames_20261216_v1'
+    if (typeof window === 'undefined') return
+    if (localStorage.getItem(MIGRATED_KEY)) return
+    if (loading) return
+    if (products.length === 0) {
+      if (!loadError) localStorage.setItem(MIGRATED_KEY, '1')
+      return
+    }
+    const cached = loadProductsAnyCached()
+    const pending = CATEGORY_RENAMES.filter(([from]) =>
+      products.some(p => p.category === from) || cached.some(p => p.category === from)
+    )
+    setExtraCats(prev => {
+      const updated = migrateCats(prev)
+      saveCats(updated)
+      return updated
+    })
+    if (pending.length === 0) {
+      localStorage.setItem(MIGRATED_KEY, '1')
+      return
+    }
+    setProducts(prev => prev.map(p => {
+      const category = renameProductCategory(p.category)
+      return category === p.category ? p : { ...p, category }
+    }))
+    let cancelled = false
+    ;(async () => {
+      for (const [from, to] of pending) {
+        const res = await fetch(PM_API, {
+          method: 'PATCH',
+          headers: jsonHeaders,
+          body: JSON.stringify({ filter_category: from, category: to }),
+        })
+        if (!res.ok || cancelled) return
+      }
+      if (!cancelled) localStorage.setItem(MIGRATED_KEY, '1')
+    })()
+    return () => { cancelled = true }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [products, loading, loadError])
 
   /* ── "의류" → "의류-상의" 1회 DB 마이그레이션 ── */
   useEffect(() => {
