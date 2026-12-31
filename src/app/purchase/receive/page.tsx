@@ -27,23 +27,74 @@ const PM_PRODUCTS_CACHE_SYNC_KEY = 'pm_products_cache_sync'
 ── */
 type SyncDelta = { prodId: string; optName: string; barcode?: string; orderedDelta: number; receivedDelta: number }
 const normBc = (s?: string | null) => String(s ?? '').trim()
+const normKey = (s?: string | null) => String(s ?? '').trim().replace(/\s+/g, ' ').toUpperCase()
+
+/** 바코드가 옵션 하나와 맞으면 그 옵션. 아니면 옵션명·한글명이 하나일 때만 그 옵션. */
+function findReceiveOption(prod: PmProduct, barcode: string, optName: string): PmOption | null {
+  const bc = normKey(barcode)
+  if (bc) {
+    const hits = prod.options.filter(o => normKey(o.barcode) === bc)
+    if (hits.length === 1) return hits[0]
+    if (hits.length > 1) return null
+  }
+  const on = normKey(optName)
+  if (!on) return null
+  const hits = prod.options.filter(o => normKey(o.name) === on || normKey(o.korean_name) === on)
+  return hits.length === 1 ? hits[0] : null
+}
+
+function resolveReceiveTarget(
+  products: PmProduct[],
+  barcode: string,
+  productCode: string,
+  optName: string,
+): { prod: PmProduct; opt: PmOption } | null {
+  const bc = normKey(barcode)
+  if (bc) {
+    const hits: { prod: PmProduct; opt: PmOption }[] = []
+    for (const prod of products) {
+      const opt = prod.options.find(o => normKey(o.barcode) === bc)
+      if (opt) hits.push({ prod, opt })
+    }
+    if (hits.length === 1) return hits[0]
+  }
+  const code = normKey(productCode)
+  if (!code) return null
+  const prod = products.find(p => normKey(p.code) === code)
+  if (!prod) return null
+  const opt = findReceiveOption(prod, '', optName)
+  return opt ? { prod, opt } : null
+}
+
+function optionReceived(products: PmProduct[], prodId: string, barcode: string, optName: string): number | null {
+  const prod = products.find(p => p.id === prodId)
+  if (!prod) return null
+  const opt = findReceiveOption(prod, barcode, optName)
+  if (!opt) return null
+  return opt.received || 0
+}
+
 function applyProductDeltas(prods: PmProduct[], deltas: SyncDelta[]): PmProduct[] {
   return prods.map(prod => {
     const related = deltas.filter(d => d.prodId === prod.id)
     if (!related.length) return prod
-    const updatedOptions = prod.options.map((opt: PmOption) => {
-      const delta = related.find(d => {
-        const db = normBc(d.barcode)
-        const ob = normBc(opt.barcode)
-        if (db && ob) return db === ob
-        if (!db && d.optName) return d.optName === opt.name || d.optName === opt.korean_name
-        return false
-      })
-      if (!delta) return opt
-      const newOrdered  = Math.max(0, (opt.ordered  || 0) + delta.orderedDelta)
-      const newReceived = Math.max(0, (opt.received || 0) + delta.receivedDelta)
+    const orderedAdd = prod.options.map(() => 0)
+    const receivedAdd = prod.options.map(() => 0)
+    for (const d of related) {
+      const opt = findReceiveOption(prod, d.barcode || '', d.optName)
+      const idx = opt ? prod.options.indexOf(opt) : -1
+      if (idx < 0) continue
+      orderedAdd[idx] += d.orderedDelta
+      receivedAdd[idx] += d.receivedDelta
+    }
+    const updatedOptions = prod.options.map((opt: PmOption, idx: number) => {
+      const orderedDelta = orderedAdd[idx]
+      const receivedDelta = receivedAdd[idx]
+      if (orderedDelta === 0 && receivedDelta === 0) return opt
+      const newOrdered  = Math.max(0, (opt.ordered  || 0) + orderedDelta)
+      const newReceived = Math.max(0, (opt.received || 0) + receivedDelta)
       const prevStock   = opt.current_stock ?? Math.max(0, (opt.received || 0) - (opt.sold || 0))
-      const newStock    = Math.max(0, prevStock + delta.receivedDelta)
+      const newStock    = Math.max(0, prevStock + receivedDelta)
       return { ...opt, ordered: newOrdered, received: newReceived, current_stock: newStock }
     })
     // 품절 상태이고 입고 후 전체 재고 합산 > 0 이면 자동으로 판매중 복구
@@ -205,26 +256,31 @@ export default function ReceiveManagePage() {
     const data = await apiFetchPurchases()
     setPurchases(data)
   }, [])
-  const loadProducts = useCallback(async (force = false) => {
+  const loadProducts = useCallback(async (force = false): Promise<PmProduct[] | null> => {
     if (!force) {
       try {
         const raw = localStorage.getItem(CACHE_KEY)
         if (raw) {
           const { ts, data } = JSON.parse(raw)
           if (Date.now() - ts < CACHE_TTL && Array.isArray(data) && data.length > 0) {
-            setProducts(data as PmProduct[]); return
+            setProducts(data as PmProduct[])
+            return data as PmProduct[]
           }
         }
       } catch { /* ignore */ }
     }
     try {
-      const res = await fetch(`/api/pm-products${force ? `?t=${Date.now()}` : ''}`)
+      const res = await fetch(`/api/pm-products${force ? `?t=${Date.now()}` : ''}`, { cache: 'no-store' })
       if (res.ok) {
         const data = await res.json()
-        setProducts(data as PmProduct[])
-        try { localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data })) } catch { /* ignore */ }
+        if (Array.isArray(data)) {
+          setProducts(data as PmProduct[])
+          try { localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data })) } catch { /* ignore */ }
+          return data as PmProduct[]
+        }
       }
     } catch { /* ignore */ }
+    return null
   }, [])
   useEffect(() => { loadPurchases(); loadProducts() }, [loadPurchases, loadProducts])
 
@@ -267,9 +323,13 @@ export default function ReceiveManagePage() {
     const rows = deltas.filter(d => d.prodId && (d.orderedDelta !== 0 || d.receivedDelta !== 0))
     if (!rows.length) return products
     await syncProductQty(products, rows)
-    const updated = applyProductDeltas(products, rows)
-    setProducts(updated)
-    try { localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data: updated })) } catch { /* ignore */ }
+    // 미입고 목록은 서버의 received를 기준으로 다시 그린다. 로컬 추정만 하면 반영 누락이 화면에 남을 수 있다.
+    const fresh = await loadProducts(true)
+    const updated = fresh ?? applyProductDeltas(products, rows)
+    if (!fresh) {
+      setProducts(updated)
+      try { localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data: updated })) } catch { /* ignore */ }
+    }
     broadcastPmProductsCacheSync()
     try { localStorage.setItem('pm_products_mapping_signal', Date.now().toString()) } catch { /* ignore */ }
     return updated
@@ -333,21 +393,11 @@ export default function ReceiveManagePage() {
         const itemKey  = `${p.id}|${i}`
 
         let prodId = '', prodAbbr = '', optImage = ''
-        const bcNorm = (barcode || '').trim()
-        if (bcNorm) {
-          for (const prod of products) {
-            const opt = prod.options.find(o => (o.barcode || '').trim() === bcNorm)
-            if (opt) { prodId = prod.id; prodAbbr = prod.abbr || prod.name; optImage = opt.image || ''; break }
-          }
-        }
-        if (!prodId) {
-          const prod = products.find(pr => pr.code === item.product_code)
-          if (prod) {
-            const opt = prod.options.find(o =>
-              o.name === item.option_name || o.korean_name === item.option_name
-            )
-            prodId = prod.id; prodAbbr = prod.abbr || prod.name; optImage = opt?.image || ''
-          }
+        const hit = resolveReceiveTarget(products, barcode, item.product_code, item.option_name)
+        if (hit) {
+          prodId = hit.prod.id
+          prodAbbr = hit.prod.abbr || hit.prod.name
+          optImage = hit.opt.image || ''
         }
 
         items.push({
@@ -451,56 +501,123 @@ export default function ReceiveManagePage() {
 
     setSaving(true)
     try {
-    // 바코드 기준 우선 매핑, 없으면 상품코드+옵션명으로 매핑
-    const deltas = toConfirm.map(item => {
-      let prodId = item.prodId
-      // prodId가 없는 경우 재탐색 (barcode 우선 → product_code+option_name fallback)
-      if (!prodId && item.barcode) {
-        for (const prod of products) {
-          const opt = prod.options.find(o => (o.barcode || '').trim() === (item.barcode || '').trim())
-          if (opt) { prodId = prod.id; break }
+      const catalog = (await loadProducts(true)) ?? products
+      if (!catalog.length) {
+        alert('상품 목록을 불러오지 못해 입고확정을 하지 않았습니다.')
+        return
+      }
+
+      type ResolvedLine = {
+        item: RcItem
+        prodId: string
+        optName: string
+        barcode: string
+        qty: number
+      }
+      const resolved: ResolvedLine[] = []
+      const missed: string[] = []
+      for (const item of toConfirm) {
+        const hit = resolveReceiveTarget(catalog, item.barcode, item.product_code, item.option_name)
+        if (!hit) {
+          missed.push(`${item.product_code || '-'} / ${item.option_name || '-'} / ${normBc(item.barcode) || '-'}`)
+          continue
+        }
+        resolved.push({
+          item,
+          prodId: hit.prod.id,
+          optName: hit.opt.name || hit.opt.korean_name || item.option_name,
+          barcode: normBc(hit.opt.barcode) || normBc(item.barcode),
+          qty: Number(item.received) || 0,
+        })
+      }
+      if (missed.length > 0) {
+        alert(`아래 품목은 상품 옵션을 찾지 못해 입고확정하지 않았습니다.\n${missed.map(s => `- ${s}`).join('\n')}`)
+        return
+      }
+
+      const mergedDeltas: SyncDelta[] = []
+      for (const line of resolved) {
+        if (line.qty === 0) continue
+        const existing = mergedDeltas.find(m =>
+          m.prodId === line.prodId &&
+          (line.barcode && m.barcode ? normKey(m.barcode) === normKey(line.barcode) : normKey(m.optName) === normKey(line.optName))
+        )
+        if (existing) existing.receivedDelta += line.qty
+        else mergedDeltas.push({
+          prodId: line.prodId,
+          optName: line.optName,
+          barcode: line.barcode || undefined,
+          orderedDelta: 0,
+          receivedDelta: line.qty,
+        })
+      }
+
+      const before = new Map<string, number>()
+      for (const d of mergedDeltas) {
+        const key = `${d.prodId}||${normKey(d.barcode) || normKey(d.optName)}`
+        const prev = optionReceived(catalog, d.prodId, d.barcode || '', d.optName)
+        if (prev == null) {
+          alert(`입고 전 수량을 확인하지 못해 입고확정하지 않았습니다.\n${d.optName} / ${d.barcode || '-'}`)
+          return
+        }
+        before.set(key, prev)
+      }
+
+      let fresh: PmProduct[] | null = catalog
+      let syncError = ''
+      if (mergedDeltas.length) {
+        try {
+          const updated = await commitQty(mergedDeltas)
+          fresh = updated
+        } catch (e) {
+          syncError = e instanceof Error ? e.message : String(e)
+          fresh = await loadProducts(true)
         }
       }
-      if (!prodId && item.product_code) {
-        const prod = products.find(pr => pr.code === item.product_code)
-        if (prod) prodId = prod.id
-      }
-      return {
-        prodId,
-        optName:       item.option_name,
-        barcode:       normBc(item.barcode) || undefined,
-        orderedDelta:  0,
-        receivedDelta: item.received,
-      }
-    }).filter(d => d.prodId)
 
-    // 동일 바코드(prodId+barcode) delta 합산 → syncProductQty의 rows.find 한계 해결
-    const mergedDeltas: typeof deltas = []
-    for (const d of deltas) {
-      const existing = mergedDeltas.find(m =>
-        m.prodId === d.prodId &&
-        (d.barcode && m.barcode ? m.barcode === d.barcode : m.optName === d.optName)
-      )
-      if (existing) {
-        existing.receivedDelta += d.receivedDelta
-        existing.orderedDelta  += d.orderedDelta
+      const appliedKeys = new Set<string>()
+      const short: string[] = []
+      if (mergedDeltas.length === 0) {
+        for (const line of resolved) appliedKeys.add(`${line.item.purchaseId}|${line.item.itemIndex}`)
+      } else if (!fresh) {
+        if (!syncError) {
+          for (const line of resolved) appliedKeys.add(`${line.item.purchaseId}|${line.item.itemIndex}`)
+        }
       } else {
-        mergedDeltas.push({ ...d })
+        const gainedOk = new Map<string, boolean>()
+        for (const d of mergedDeltas) {
+          const key = `${d.prodId}||${normKey(d.barcode) || normKey(d.optName)}`
+          const prev = before.get(key) ?? 0
+          const now = optionReceived(fresh, d.prodId, d.barcode || '', d.optName)
+          const ok = now != null && now >= prev + d.receivedDelta
+          gainedOk.set(key, ok)
+          if (!ok) short.push(`${d.optName} / ${d.barcode || '-'} (${d.receivedDelta}개)`)
+        }
+        for (const line of resolved) {
+          if (line.qty === 0) {
+            appliedKeys.add(`${line.item.purchaseId}|${line.item.itemIndex}`)
+            continue
+          }
+          const key = `${line.prodId}||${normKey(line.barcode) || normKey(line.optName)}`
+          if (gainedOk.get(key)) appliedKeys.add(`${line.item.purchaseId}|${line.item.itemIndex}`)
+        }
       }
-    }
 
-    if (mergedDeltas.length) await commitQty(mergedDeltas)
-    else localStorage.removeItem(CACHE_KEY)
+      if (appliedKeys.size > 0) {
+        const newKeys = new Set(confirmedKeys)
+        for (const k of appliedKeys) newKeys.add(k)
+        setConfirmedKeys(newKeys)
+        saveConfirmedKeys(newKeys)
+      }
+      setSelectedKeys(new Set())
 
-    const newKeys = new Set(confirmedKeys)
-    for (const item of toConfirm) newKeys.add(`${item.purchaseId}|${item.itemIndex}`)
-    setConfirmedKeys(newKeys)
-    saveConfirmedKeys(newKeys)
-
-    setSelectedKeys(new Set())
-    if (!mergedDeltas.length) {
-      alert('바코드 또는 상품코드가 매핑된 상품이 없어 수량 반영이 되지 않았습니다.\n입고 상품의 바코드/상품코드를 확인해 주세요.')
-    }
+      if (short.length > 0 || syncError) {
+        alert(
+          `입고 수량이 상품에 반영되지 않은 품목이 있어 해당 품목은 확정하지 않았습니다.\n` +
+          (short.length ? `${short.map(s => `- ${s}`).join('\n')}\n` : '') +
+          (syncError ? syncError : '잠시 후 다시 입고확정해 주세요.')
+        )
+      }
     } catch (e) {
       alert(`입고 확정 실패: ${e instanceof Error ? e.message : String(e)}`)
     } finally {
@@ -525,20 +642,35 @@ export default function ReceiveManagePage() {
       })
       if (error) throw new Error(error)
 
-      // 생성된 발주의 모든 항목을 confirmedKeys에 등록 (삭제 시 수량 역산 활성화)
+      const deltas: SyncDelta[] = confirmed.map((u, i) => ({
+        prodId: u.prodId, optName: items[i].option_name, barcode: normBc(u.barcode) || undefined,
+        orderedDelta: 0, receivedDelta: items[i].received,
+      })).filter(d => d.prodId && d.receivedDelta > 0)
+
+      if (deltas.length !== confirmed.length) {
+        throw new Error('상품 옵션을 찾지 못한 미입고 품목이 있어 수량을 반영하지 않았습니다.')
+      }
+
+      const catalog = products
+      const before = deltas.map(d => optionReceived(catalog, d.prodId, d.barcode || '', d.optName))
+      if (before.some(v => v == null)) throw new Error('입고 전 수량을 확인하지 못했습니다.')
+
+      const fresh = deltas.length ? await commitQty(deltas) : catalog
+      const short = deltas.filter((d, i) => {
+        const now = optionReceived(fresh, d.prodId, d.barcode || '', d.optName)
+        return now == null || now < (before[i] as number) + d.receivedDelta
+      })
+      if (short.length > 0) {
+        throw new Error('입고 수량이 상품에 반영되지 않아 확정하지 않았습니다. 다시 시도해 주세요.')
+      }
+
+      // 수량이 반영된 뒤에만 확정 표시. 먼저 표시하면 미입고가 남은 채로 확정처럼 보인다.
       if (newPurchase) {
         const newCK = new Set(confirmedKeys)
         newPurchase.items.forEach((_, idx) => newCK.add(`${newPurchase.id}|${idx}`))
         setConfirmedKeys(newCK)
         saveConfirmedKeys(newCK)
       }
-
-      const deltas: SyncDelta[] = confirmed.map((u, i) => ({
-        prodId: u.prodId, optName: items[i].option_name, barcode: normBc(u.barcode) || undefined,
-        orderedDelta: 0, receivedDelta: items[i].received,
-      })).filter(d => d.prodId && d.receivedDelta > 0)
-
-      if (deltas.length) await commitQty(deltas)
 
       await loadPurchases()
       setMiSelected(new Set()); setMiQtys({})
@@ -823,7 +955,7 @@ export default function ReceiveManagePage() {
                 let product_code = ''
                 let option_name  = ''
                 for (const prod of products) {
-                  const opt = prod.options.find(o => o.barcode === barcode)
+                  const opt = prod.options.find(o => normKey(o.barcode) === normKey(barcode))
                   if (opt) {
                     product_code = prod.code
                     option_name  = opt.name || ''
@@ -953,10 +1085,16 @@ export default function ReceiveManagePage() {
     if (!form.order_date) return
     const items: PurchaseItem[] = form.items
       .filter(i => i.product_code || i.barcode)
-      .map(i => ({
-        product_code: i.product_code, option_name: i.option_name, barcode: i.barcode,
-        ordered: Number(i.qty) || 0, received: Number(i.qty) || 0,
-      }))
+      .map(i => {
+        const hit = resolveReceiveTarget(products, i.barcode, i.product_code, i.option_name)
+        return {
+          product_code: hit?.prod.code || i.product_code,
+          option_name: hit?.opt.name || i.option_name,
+          barcode: normBc(hit?.opt.barcode) || normBc(i.barcode),
+          ordered: Number(i.qty) || 0,
+          received: Number(i.qty) || 0,
+        }
+      })
     if (!items.length) return
     setSaving(true)
     const receiveDay = form.order_date.slice(0, 10)

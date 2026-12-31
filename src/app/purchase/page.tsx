@@ -74,19 +74,25 @@ function applyDeltaToCache(
     return {
       ...p,
       options: p.options.map(o => {
-        const bcO = (o.barcode || '').trim()
-        const hit = relevant.find(r => {
-          const bcR = (r.barcode || '').trim()
-          if (bcR) return bcO === bcR
+        const bcO = (o.barcode || '').trim().toLowerCase()
+        let orderedDelta = 0
+        let receivedDelta = 0
+        let hit = false
+        for (const r of relevant) {
+          const bcR = (r.barcode || '').trim().toLowerCase()
           const on = (r.optionName || '').trim()
-          if (!on) return false
-          return o.name === on || (o.korean_name && o.korean_name === on)
-        })
+          const byBarcode = !!bcR && !!bcO && bcR === bcO
+          const byName = !byBarcode && !!on && (o.name === on || o.korean_name === on)
+          if (!byBarcode && !byName) continue
+          orderedDelta += r.orderedDelta
+          receivedDelta += r.receivedDelta
+          hit = true
+        }
         if (!hit) return o
         return {
           ...o,
-          ordered : Math.max(0, (o.ordered  ?? 0) + hit.orderedDelta),
-          received: Math.max(0, (o.received ?? 0) + hit.receivedDelta),
+          ordered : Math.max(0, (o.ordered  ?? 0) + orderedDelta),
+          received: Math.max(0, (o.received ?? 0) + receivedDelta),
         }
       }),
     }

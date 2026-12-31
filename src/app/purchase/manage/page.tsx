@@ -847,15 +847,38 @@ export default function PurchaseManagePage() {
       status: (allDone ? 'completed' : anyDone ? 'partial' : receiveTarget.status) as PurchaseStatus,
       received_at: allDone ? new Date().toISOString() : receiveTarget.received_at,
     }
-    await apiUpdatePurchase(receiveTarget.id, { items: updated.items, status: updated.status, received_at: updated.received_at })
     const deltas = receiveTarget.items.map((item, i) => {
-      const prod = products.find(p => p.code === item.product_code)
-      return { prodId: prod?.id ?? '', optName: item.option_name, orderedDelta: 0, receivedDelta: receivedItems[i] || 0 }
-    }).filter(d => d.prodId && d.receivedDelta > 0)
-    if (deltas.length) await syncProductQty(products, deltas)
-    await loadPurchases()
-    await loadProducts(true)
-    setReceiveTarget(null); setSaving(false)
+      const bc = (item.barcode || '').trim()
+      let prod = bc
+        ? products.find(p => p.options.some(o => (o.barcode || '').trim().toLowerCase() === bc.toLowerCase()))
+        : undefined
+      if (!prod) prod = products.find(p => p.code === item.product_code)
+      return {
+        prodId: prod?.id ?? '',
+        optName: item.option_name,
+        barcode: bc || undefined,
+        orderedDelta: 0,
+        receivedDelta: receivedItems[i] || 0,
+      }
+    }).filter(d => d.receivedDelta > 0)
+    if (deltas.some(d => !d.prodId)) {
+      alert('상품 옵션을 찾지 못한 품목이 있어 입고 수량을 반영하지 않았습니다.')
+      setSaving(false)
+      return
+    }
+    try {
+      // 재고를 먼저 반영한 뒤 발주 입고수량을 올린다. 재고 반영이 실패하면 미입고가 그대로 남는다.
+      if (deltas.length) await syncProductQty(products, deltas)
+      await apiUpdatePurchase(receiveTarget.id, { items: updated.items, status: updated.status, received_at: updated.received_at })
+      await loadPurchases()
+      await loadProducts(true)
+      setReceiveTarget(null)
+    } catch (e) {
+      alert(`입고 처리 실패: ${e instanceof Error ? e.message : String(e)}`)
+      await loadProducts(true)
+    } finally {
+      setSaving(false)
+    }
   }
 
   /* ── 수정 ──

@@ -37,6 +37,26 @@ interface PmOption {
   [key: string]: unknown
 }
 
+const normKey = (s: unknown) => String(s ?? '').trim().replace(/\s+/g, ' ').toUpperCase()
+
+/** 바코드가 이 상품의 옵션 하나와 맞으면 그 옵션. 아니면 옵션명·한글명이 하나일 때만 그 옵션. */
+function resolveOptionIndex(opts: PmOption[], row: SyncRow): number {
+  const rb = normKey(row.barcode)
+  if (rb) {
+    const hits: number[] = []
+    opts.forEach((opt, i) => { if (normKey(opt.barcode) === rb) hits.push(i) })
+    if (hits.length === 1) return hits[0]
+    if (hits.length > 1) return -1
+  }
+  const on = normKey(row.optName)
+  if (!on) return -1
+  const hits: number[] = []
+  opts.forEach((opt, i) => {
+    if (normKey(opt.name) === on || normKey(opt.korean_name) === on) hits.push(i)
+  })
+  return hits.length === 1 ? hits[0] : -1
+}
+
 export async function POST(req: NextRequest) {
   try {
     const { updates }: { updates: SyncRow[] } = await req.json()
@@ -44,10 +64,14 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'updates 배열이 비어있습니다' }, { status: 400 })
     }
 
+    // prodId가 없는 행은 조용히 버리지 않는다. 버리면 입고확정만 되고 미입고가 남는다.
+    if (updates.some(r => !r?.prodId)) {
+      return NextResponse.json({ error: '상품이 지정되지 않은 수량 변경이 있습니다' }, { status: 400 })
+    }
+
     // prodId 별로 그룹핑
     const grouped: Record<string, SyncRow[]> = {}
     for (const r of updates) {
-      if (!r.prodId) continue
       if (!grouped[r.prodId]) grouped[r.prodId] = []
       grouped[r.prodId].push(r)
     }
@@ -82,24 +106,35 @@ export async function POST(req: NextRequest) {
           continue
         }
 
-        // ② 수량 업데이트
-        const updatedOpts = baseOpts.map((opt: PmOption) => {
-          const ob = String(opt.barcode ?? '').trim()
-          const u = rows.find(r => {
-            const rb = String(r.barcode ?? '').trim()
-            if (rb) return rb === ob
-            const on = String(r.optName ?? '').trim()
-            if (!on) return false
-            return on === String(opt.name ?? '').trim() || on === String(opt.korean_name ?? '').trim()
-          })
-          if (!u) return opt
+        // ② 수량 업데이트. 같은 옵션에 여러 행이 오면 합산하고, 한 행이라도 옵션을 못 찾으면 이 상품은 저장하지 않는다.
+        const orderedAdd = baseOpts.map(() => 0)
+        const receivedAdd = baseOpts.map(() => 0)
+        const missed: string[] = []
+        for (const row of rows) {
+          const idx = resolveOptionIndex(baseOpts, row)
+          if (idx < 0) {
+            missed.push(`${row.optName || '-'} / ${String(row.barcode ?? '').trim() || '-'}`)
+            continue
+          }
+          orderedAdd[idx] += Number(row.orderedDelta) || 0
+          receivedAdd[idx] += Number(row.receivedDelta) || 0
+        }
+        if (missed.length > 0) {
+          results.push({ prodId, ok: false, error: `옵션을 찾지 못함: ${missed.join(', ')}` })
+          continue
+        }
 
-          const newOrdered  = Math.max(0, (opt.ordered  || 0) + u.orderedDelta)
-          const newReceived = Math.max(0, (opt.received || 0) + u.receivedDelta)
+        const updatedOpts = baseOpts.map((opt: PmOption, idx: number) => {
+          const orderedDelta = orderedAdd[idx]
+          const receivedDelta = receivedAdd[idx]
+          if (orderedDelta === 0 && receivedDelta === 0) return opt
+
+          const newOrdered  = Math.max(0, (opt.ordered  || 0) + orderedDelta)
+          const newReceived = Math.max(0, (opt.received || 0) + receivedDelta)
           const prevStock   = opt.current_stock !== undefined
             ? opt.current_stock
             : Math.max(0, (opt.received || 0) - (opt.sold || 0))
-          const newStock    = Math.max(0, prevStock + u.receivedDelta)
+          const newStock    = Math.max(0, prevStock + receivedDelta)
 
           return { ...opt, ordered: newOrdered, received: newReceived, current_stock: newStock }
         })
