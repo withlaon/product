@@ -248,6 +248,8 @@ export default function ReceiveManagePage() {
   /* 미입고 선택 → 입고확정 */
   const [miSelected,    setMiSelected]    = useState<Set<string>>(new Set())
   const [miQtys,        setMiQtys]        = useState<Record<string, string>>({})
+  /* 미입고 수량 수정값. 저장 전에는 목록 숫자와 따로 둔다. */
+  const [miEditQtys,    setMiEditQtys]    = useState<Record<string, string>>({})
   const [loadedImages,  setLoadedImages]  = useState<Record<string, string>>({})
   const [optImageFetchGen, setOptImageFetchGen] = useState(0)
 
@@ -698,8 +700,95 @@ export default function ReceiveManagePage() {
       await commitQty(deltas)
       setMiSelected(new Set())
       setMiQtys({})
+      setMiEditQtys({})
     } catch (e) {
       alert(`삭제 실패: ${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const miEditDirty = unreceivedList.filter(u => {
+    const raw = miEditQtys[uKey(u)]
+    if (raw == null || raw.trim() === '') return false
+    const next = Number(raw)
+    return Number.isInteger(next) && next !== u.qty
+  })
+
+  /* ── 미입고 수량 저장: 발주수량을 고쳐 미입고(발주-입고)가 입력값과 같아지게 한다 ── */
+  const handleSaveUnreceivedQty = async () => {
+    const changes: { u: typeof unreceivedList[number]; next: number }[] = []
+    for (const u of unreceivedList) {
+      const raw = miEditQtys[uKey(u)]
+      if (raw == null || raw.trim() === '') continue
+      const next = Number(raw)
+      if (!Number.isInteger(next) || next < 0) {
+        alert(`${u.prodCode} / ${u.optName || u.barcode || '-'} 미입고 수량은 0 이상의 정수로 입력하세요.`)
+        return
+      }
+      if (next !== u.qty) changes.push({ u, next })
+    }
+    if (!changes.length) { alert('수정한 미입고 수량이 없습니다.'); return }
+
+    setSaving(true)
+    try {
+      const catalog = (await loadProducts(true)) ?? products
+      const deltas: SyncDelta[] = []
+      for (const { u, next } of changes) {
+        const hit = resolveReceiveTarget(catalog, u.barcode, u.prodCode, u.optName)
+        if (!hit) {
+          alert(`${u.prodCode} / ${u.optName || '-'} 상품 옵션을 찾지 못해 저장하지 않았습니다.`)
+          return
+        }
+        const ordered = hit.opt.ordered || 0
+        const received = hit.opt.received || 0
+        const current = ordered - received
+        if (current !== u.qty) {
+          alert(`${u.prodCode} / ${u.optName || '-'} 미입고 수량이 바뀌었습니다. 화면을 확인한 뒤 다시 저장해 주세요.`)
+          setMiEditQtys({})
+          return
+        }
+        deltas.push({
+          prodId: hit.prod.id,
+          optName: hit.opt.name || hit.opt.korean_name || u.optName,
+          barcode: normBc(hit.opt.barcode) || normBc(u.barcode) || undefined,
+          orderedDelta: next - current,
+          receivedDelta: 0,
+        })
+      }
+
+      const fresh = await commitQty(deltas)
+      const missed = changes.filter(({ u, next }) => {
+        const hit = resolveReceiveTarget(fresh, u.barcode, u.prodCode, u.optName)
+        if (!hit) return next !== 0
+        return ((hit.opt.ordered || 0) - (hit.opt.received || 0)) !== next
+      })
+      if (missed.length > 0) {
+        alert('미입고 수량이 저장되지 않은 품목이 있습니다. 다시 저장해 주세요.')
+        return
+      }
+
+      setMiEditQtys({})
+      setMiQtys(prev => {
+        const nq = { ...prev }
+        for (const { u, next } of changes) {
+          const k = uKey(u)
+          if (nq[k] == null) continue
+          const typed = Number(nq[k]) || 0
+          if (next <= 0) delete nq[k]
+          else if (typed > next || typed === u.qty) nq[k] = String(next)
+        }
+        return nq
+      })
+      setMiSelected(prev => {
+        const ns = new Set(prev)
+        for (const { u, next } of changes) {
+          if (next <= 0) ns.delete(uKey(u))
+        }
+        return ns
+      })
+    } catch (e) {
+      alert(`미입고 수량 저장 실패: ${e instanceof Error ? e.message : String(e)}`)
     } finally {
       setSaving(false)
     }
@@ -1183,12 +1272,20 @@ export default function ReceiveManagePage() {
                 </span>
               )}
             </div>
-            {miSelected.size > 0 && (
-              <button onClick={() => { setMiSelected(new Set()); setMiQtys({}) }}
-                style={{ fontSize: '11px', color:'#94a3b8', background:'none', border:'none', cursor:'pointer', fontWeight:700 }}>
-                선택 해제
-              </button>
-            )}
+            <div style={{ display:'flex', alignItems:'center', gap:8 }}>
+              {miEditDirty.length > 0 && (
+                <button onClick={() => void handleSaveUnreceivedQty()} disabled={saving}
+                  style={{ fontSize: '11px', fontWeight:800, color:'white', background: saving ? '#a3a3a3' : '#2563eb', border:'none', borderRadius:6, padding:'4px 10px', cursor: saving ? 'not-allowed' : 'pointer' }}>
+                  {saving ? '저장 중...' : `미입고 저장 (${miEditDirty.length})`}
+                </button>
+              )}
+              {miSelected.size > 0 && (
+                <button onClick={() => { setMiSelected(new Set()); setMiQtys({}) }}
+                  style={{ fontSize: '11px', color:'#94a3b8', background:'none', border:'none', cursor:'pointer', fontWeight:700 }}>
+                  선택 해제
+                </button>
+              )}
+            </div>
           </div>
           <div style={{ flex:1, overflow:'auto' }}>
             {unreceivedList.length === 0
@@ -1213,9 +1310,10 @@ export default function ReceiveManagePage() {
                             } else { setMiSelected(new Set()); setMiQtys({}) }
                           }} style={{ cursor:'pointer' }}/>
                       </th>
-                      {['이미지','상품약어 / 옵션','바코드','미입고 / 입고수량'].map(h => (
+                      {['이미지','상품약어 / 옵션','바코드'].map(h => (
                         <th key={h} style={{ padding:'6px 8px', fontWeight:800, color:'#64748b', fontSize: '10.5px', textAlign:'center', borderBottom:'1px solid #f1f5f9', whiteSpace:'nowrap' }}>{h}</th>
                       ))}
+                      <th style={{ padding:'6px 8px', fontWeight:800, color:'#64748b', fontSize: '10.5px', textAlign:'center', borderBottom:'1px solid #f1f5f9', whiteSpace:'nowrap', position:'sticky', right:0, background:'#f8fafc', zIndex:2 }}>미입고</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1254,14 +1352,18 @@ export default function ReceiveManagePage() {
                             <div style={{ fontSize: '10.5px', color:'#64748b', marginTop:1, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{u.optName}</div>
                           </td>
                           <td data-pm-barcode="1" style={{ padding:'5px 8px', fontSize: 11, fontWeight: 900, color: '#000000', letterSpacing: '0.02em', whiteSpace:'nowrap' }}>{u.barcode || '-'}</td>
-                          <td style={{ padding:'5px 6px', width:76, textAlign:'center' }} onClick={e => e.stopPropagation()}>
-                            {sel ? (
+                          <td style={{ padding:'5px 6px', width:72, textAlign:'center', position:'sticky', right:0, background: sel ? '#f0fdf4' : '#fff', zIndex:1 }} onClick={e => e.stopPropagation()}>
+                            <input type="number" min="0" step="1"
+                              value={miEditQtys[k] ?? String(u.qty)}
+                              onChange={e => setMiEditQtys(prev => ({ ...prev, [k]: e.target.value }))}
+                              onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); void handleSaveUnreceivedQty() } }}
+                              style={{ width:58, border:'1.5px solid #fecaca', borderRadius:6, padding:'3px 5px', fontSize: '12px', fontWeight:900, textAlign:'center', outline:'none', color:'#dc2626', background:'#fff' }}/>
+                            {sel && (
                               <input type="number" min="1"
                                 value={miQtys[k] ?? ''}
                                 onChange={e => setMiQtys(prev => ({ ...prev, [k]: e.target.value }))}
-                                style={{ width:'100%', border:'1.5px solid #059669', borderRadius:6, padding:'3px 5px', fontSize: '11.5px', fontWeight:800, textAlign:'center', outline:'none', color:'#059669' }}/>
-                            ) : (
-                              <span style={{ fontWeight:900, color:'#dc2626', fontSize: '13px' }}>{u.qty}</span>
+                                title="입고수량"
+                                style={{ width:58, marginTop:4, border:'1.5px solid #059669', borderRadius:6, padding:'3px 5px', fontSize: '11.5px', fontWeight:800, textAlign:'center', outline:'none', color:'#059669' }}/>
                             )}
                           </td>
                         </tr>
