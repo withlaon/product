@@ -675,8 +675,44 @@ export function loadMappings(): MappingStore {
   } catch { return {} }
 }
 
+function mappingBarcode(m: ProductMapping | undefined): string {
+  return String(m?.barcode ?? '').trim()
+}
+
+/** 같은 키는 바코드가 있는 매핑을 남긴다. 약어만 있는 저장이 기존 바코드를 지우지 않게 한다. */
+export function mergeMappingStores(base: MappingStore, incoming: MappingStore): MappingStore {
+  const out: MappingStore = { ...base }
+  for (const [key, next] of Object.entries(incoming ?? {})) {
+    if (!next || typeof next !== 'object') continue
+    const prev = out[key]
+    if (!prev) {
+      out[key] = next
+      continue
+    }
+    const prevBc = mappingBarcode(prev)
+    const nextBc = mappingBarcode(next)
+    if (nextBc) {
+      out[key] = { ...prev, ...next, barcode: nextBc }
+    } else if (prevBc) {
+      out[key] = {
+        ...next,
+        ...prev,
+        abbreviation: next.abbreviation || prev.abbreviation,
+        loca: next.loca || prev.loca,
+        barcode: prevBc,
+      }
+    } else {
+      out[key] = { ...prev, ...next }
+    }
+  }
+  return out
+}
+
 export function saveMappings(m: MappingStore) {
-  try { localStorage.setItem(MAPPING_KEY, JSON.stringify(m)) } catch {}
+  try {
+    const merged = mergeMappingStores(loadMappings(), m)
+    localStorage.setItem(MAPPING_KEY, JSON.stringify(merged))
+  } catch {}
 }
 
 /** 매핑 키: 상품명 + 옵션 복합키 (없으면 상품명만) */
@@ -686,6 +722,15 @@ export function makeMappingKey(product_name: string, option?: string): string {
 
 function normMapText(s: string): string {
   return s.toLowerCase().replace(/[\s\-_,./()（）【】\[\]]/g, '')
+}
+
+/** 쇼핑몰 말머리와 몰 접미를 빼고 상품관리 이름과 맞춘다. 예: [당일발송]상품명, 상품명_F */
+export function canonicalMallProductName(name: string): string {
+  return String(name ?? '')
+    .trim()
+    .replace(/^(\[[^\]]+\]\s*)+/g, '')
+    .replace(/_F$/i, '')
+    .trim()
 }
 
 type MappingIdxEntry = { npo: string; mapping: ProductMapping }
@@ -698,12 +743,13 @@ function mappingCandidates(mappings: MappingStore, nn: string): MappingIdxEntry[
     for (const [k, v] of Object.entries(mappings)) {
       if (!v?.barcode) continue
       const [pn, po] = splitMappingKey(k)
-      const key = normMapText(pn)
-      if (!key) continue
       const entry = { npo: normMapText(po), mapping: v }
-      const arr = idx.get(key)
-      if (arr) arr.push(entry)
-      else idx.set(key, [entry])
+      const keys = new Set([normMapText(pn), normMapText(canonicalMallProductName(pn))].filter(Boolean))
+      for (const key of keys) {
+        const arr = idx.get(key)
+        if (arr) arr.push(entry)
+        else idx.set(key, [entry])
+      }
     }
     mappingLookupIndex.set(mappings, idx)
   }
@@ -719,11 +765,16 @@ export function lookupMapping(mappings: MappingStore, product_name: string, opti
   if (!opt && mappings[name]?.barcode) return mappings[name]
 
   const nn = normMapText(name)
+  const nc = normMapText(canonicalMallProductName(name))
   const no = normMapText(opt)
   let best: ProductMapping | undefined
   let bestScore = 0
-  if (nn) {
-    for (const c of mappingCandidates(mappings, nn)) {
+  const seen = new Set<ProductMapping>()
+  for (const key of [nn, nc]) {
+    if (!key) continue
+    for (const c of mappingCandidates(mappings, key)) {
+      if (seen.has(c.mapping)) continue
+      seen.add(c.mapping)
       const npo = c.npo
       let score = 1
       if (!no && !npo) score = 4
@@ -737,18 +788,113 @@ export function lookupMapping(mappings: MappingStore, product_name: string, opti
   if (best) return best
   if (exact) return exact
   if (mappings[name]) return mappings[name]
+  const canon = canonicalMallProductName(name)
+  if (canon && canon !== name && mappings[canon]) return mappings[canon]
   return { abbreviation: '', loca: '' }
 }
 
-/** 출고내역·리스트 표시용: 주문관리에서 매핑한 바코드를 항상 최우선 (그다음 item.sku) */
+function barcodeFromProductOption(
+  product: AutoMatchProduct | undefined,
+  option: string,
+  myOptionName?: string,
+): string {
+  if (!product) return ''
+  const opts = product.options ?? []
+  if (myOptionName) {
+    const named = opts.find(o => o.name === myOptionName && String(o.barcode ?? '').trim())
+    if (named?.barcode) return String(named.barcode).trim()
+  }
+  const matched = autoMatchBarcode(product.name ?? product.abbr ?? '', option, [product])
+  if (matched?.barcode) return matched.barcode.trim()
+  const pool = opts.filter(o => String(o.barcode ?? '').trim())
+  if (pool.length === 1) return String(pool[0].barcode).trim()
+  return ''
+}
+
+function findProductForOrderItem(
+  products: AutoMatchProduct[],
+  item: { product_name?: string; option?: string },
+  mapping: ProductMapping,
+  abbrHint?: string,
+): AutoMatchProduct | undefined {
+  if (mapping.product_id) {
+    const byId = products.find(p => p.id === mapping.product_id)
+    if (byId) return byId
+  }
+  const names = [
+    mapping.abbreviation,
+    abbrHint,
+    mapping.my_product_name,
+    item.product_name,
+    canonicalMallProductName(item.product_name ?? ''),
+  ].map(s => String(s ?? '').trim()).filter(Boolean)
+  for (const name of names) {
+    const hit = autoMatchBarcode(name, item.option ?? '', products)
+    if (!hit) continue
+    const found = products.find(p =>
+      (p.options ?? []).some(o => String(o.barcode ?? '').trim() === hit.barcode),
+    )
+    if (found) return found
+  }
+  return undefined
+}
+
+/** 출고내역·리스트 표시용: 매핑 바코드 → 상품관리 옵션 바코드 → item.sku */
 export function resolveMappedBarcode(
   mappings: MappingStore,
   item: { product_name?: string; sku?: string; option?: string },
+  products?: AutoMatchProduct[],
+  abbrHint?: string,
 ): string {
   const m = lookupMapping(mappings, item.product_name ?? '', item.option)
   const fromMap = String(m.barcode ?? '').trim()
   if (fromMap) return fromMap
+  const pool = products && products.length > 0 ? products : loadCachedProductsForMatch()
+  if (pool.length > 0) {
+    const product = findProductForOrderItem(pool, item, m, abbrHint)
+    const fromProduct = barcodeFromProductOption(product, item.option ?? '', m.my_option_name)
+    if (fromProduct) return fromProduct
+    const names = [
+      abbrHint,
+      m.abbreviation,
+      item.product_name,
+      canonicalMallProductName(item.product_name ?? ''),
+    ].map(s => String(s ?? '').trim()).filter(Boolean)
+    for (const name of names) {
+      const hit = autoMatchBarcode(name, item.option ?? '', pool)
+      if (hit?.barcode) return hit.barcode.trim()
+    }
+  }
   return String(item.sku ?? '').trim()
+}
+
+/** 주문 품목의 매핑이 비어 있으면 상품관리 기준으로 바코드·상품 연결을 채운다. */
+export function fillMappingFromProducts(
+  mappings: MappingStore,
+  productName: string,
+  option: string,
+  products: AutoMatchProduct[],
+  abbrHint?: string,
+): ProductMapping {
+  const key = makeMappingKey(productName, option)
+  const current = mappings[key] ?? lookupMapping(mappings, productName, option)
+  const barcode = String(current.barcode ?? '').trim()
+    || resolveMappedBarcode(mappings, { product_name: productName, option }, products, abbrHint)
+  if (!barcode) {
+    if (current.abbreviation || current.loca || current.product_id) return current
+    return { abbreviation: abbrHint ?? '', loca: '' }
+  }
+  const product = products.find(p => (p.options ?? []).some(o => String(o.barcode ?? '').trim() === barcode))
+  const opt = product?.options?.find(o => String(o.barcode ?? '').trim() === barcode)
+  return {
+    abbreviation: current.abbreviation || abbrHint || product?.abbr || '',
+    loca: current.loca || '',
+    barcode,
+    product_id: current.product_id || product?.id,
+    product_code: current.product_code || product?.code,
+    my_product_name: current.my_product_name || product?.name,
+    my_option_name: current.my_option_name || opt?.name,
+  }
 }
 
 /** 매핑 키에서 [상품명, 옵션] 분리 */
@@ -767,7 +913,7 @@ export interface AutoMatchProduct {
   name?: string
   abbr?: string
   code?: string
-  options: Array<{ barcode?: string; name?: string; korean_name?: string }>
+  options?: Array<{ barcode?: string; name?: string; korean_name?: string }>
 }
 export interface AutoMatchBarcodeResult {
   barcode: string

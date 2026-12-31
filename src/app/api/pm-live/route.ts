@@ -21,6 +21,54 @@ type OrderLike = { id?: unknown }
 
 const ORDERS_KEY = 'pm_orders_v1'
 const ORDERS_DELETED_KEY = 'pm_orders_deleted_v1'
+const MAPPING_KEY = 'pm_product_mapping_v1'
+
+type MappingLike = {
+  barcode?: unknown
+  abbreviation?: unknown
+  loca?: unknown
+  product_id?: unknown
+}
+
+function parseMappingStore(payload: string | undefined): Record<string, MappingLike> {
+  const parsed = parseJson(payload)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+  return parsed as Record<string, MappingLike>
+}
+
+function mappingBarcode(m: MappingLike | undefined): string {
+  return String(m?.barcode ?? '').trim()
+}
+
+/** 매핑은 키별로 합치고, 바코드가 있는 항목을 남긴다. 짧은 저장이 전체 매핑을 지우지 않게 한다. */
+function mergeMappingPayload(existing: string | undefined, incoming: string): string {
+  const base = parseMappingStore(existing)
+  const next = parseMappingStore(incoming)
+  const out: Record<string, MappingLike> = { ...base }
+  for (const [key, value] of Object.entries(next)) {
+    if (!value || typeof value !== 'object') continue
+    const prev = out[key]
+    if (!prev) {
+      out[key] = value
+      continue
+    }
+    const prevBc = mappingBarcode(prev)
+    const nextBc = mappingBarcode(value)
+    if (nextBc) out[key] = { ...prev, ...value, barcode: nextBc }
+    else if (prevBc) {
+      out[key] = {
+        ...value,
+        ...prev,
+        abbreviation: value.abbreviation || prev.abbreviation,
+        loca: value.loca || prev.loca,
+        barcode: prevBc,
+      }
+    } else {
+      out[key] = { ...prev, ...value }
+    }
+  }
+  return JSON.stringify(out)
+}
 
 function parseJson(payload: string | undefined): unknown {
   if (!payload) return null
@@ -149,6 +197,11 @@ export async function PUT(req: NextRequest) {
       const deletedIds = new Set(parseDeletedIds(items[ORDERS_DELETED_KEY]?.payload))
       items[ORDERS_KEY] = {
         payload: mergeOrdersPayload(items[ORDERS_KEY]?.payload, body.payload, deletedIds),
+        updated_at,
+      }
+    } else if (key === MAPPING_KEY) {
+      items[MAPPING_KEY] = {
+        payload: mergeMappingPayload(items[MAPPING_KEY]?.payload, body.payload),
         updated_at,
       }
     } else {

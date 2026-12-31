@@ -15,7 +15,7 @@ import {
   upsertInvoiceQueue,
   loadShippedOrders, saveShippedOrders, ensureOrdersHydrated, cjRecipientName,
   mpToChannel, resolveMappedBarcode, resolvePickInfo, comparePickLoca, autoMatchBarcode,
-  cjItemLabel, loadPickProducts,
+  cjItemLabel, loadPickProducts, fillMappingFromProducts, canonicalMallProductName,
 } from '@/lib/orders'
 import type { Order, MappingStore, PickProduct } from '@/lib/orders'
 import { idbGet } from '@/lib/local-quota'
@@ -468,7 +468,7 @@ function printPickingList(orders: Order[], mappings: MappingStore, liveProducts:
         size,
         quantity: item.quantity,
         loca,
-        sku:      resolveMappedBarcode(mappings, item) || item.sku || '',
+        sku:      resolveMappedBarcode(mappings, item, productCache.map(p => ({ ...p, options: p.options ?? [] }))) || item.sku || '',
       })
     }
   }
@@ -671,6 +671,43 @@ export default function OrdersPage() {
     return () => window.removeEventListener('pm_mapping_updated', onMappingSync)
   }, [])
 
+  /* 상품 목록이 준비되면 매핑·약어·상품명으로 빠진 바코드를 채워 목록에 바로 보이게 한다. */
+  useEffect(() => {
+    if (myProducts.length === 0 || orders.length === 0) return
+    const maps = loadMappings()
+    const nextMaps: MappingStore = { ...maps }
+    let mapChanged = false
+    let orderChanged = false
+    const nextOrders = orders.map(order => ({
+      ...order,
+      items: order.items.map(item => {
+        const abbrHint = String(order.extra_data?.['상품명관리용'] ?? '')
+        const key = makeMappingKey(item.product_name, item.option ?? '')
+        const filled = fillMappingFromProducts(nextMaps, item.product_name, item.option ?? '', myProducts, abbrHint || nextMaps[key]?.abbreviation)
+        if (filled.barcode && nextMaps[key]?.barcode !== filled.barcode) {
+          nextMaps[key] = { ...(nextMaps[key] ?? { abbreviation: '', loca: '' }), ...filled }
+          mapChanged = true
+        }
+        const bc = String(filled.barcode ?? '').trim()
+          || resolveMappedBarcode(nextMaps, item, myProducts, abbrHint)
+        if (bc && (item.sku || '').trim() !== bc) {
+          orderChanged = true
+          return { ...item, sku: bc }
+        }
+        return item
+      }),
+    }))
+    if (mapChanged) {
+      saveMappings(nextMaps)
+      setMappings(loadMappings())
+      try { window.dispatchEvent(new CustomEvent('pm_mapping_updated')) } catch { /* ignore */ }
+    }
+    if (orderChanged) {
+      setOrders(nextOrders)
+      saveOrders(nextOrders)
+    }
+  }, [myProducts, orders])
+
   /* 날짜별 표시 주문 */
   const dailyOrders = useMemo(() =>
     orders
@@ -759,33 +796,37 @@ export default function OrdersPage() {
           keySet[key] = true
         })
       })
+    const latestMaps = loadMappings()
     const draft: MappingStore = {}
     Object.keys(keySet).forEach(key => {
-      if (mappings[key]) {
-        draft[key] = mappings[key]
-        return
-      }
-      // 정확 키 미일치 시: 같은 주문서 상품명으로 이전에 수동 매핑된 항목 검색 → 상품 기본 정보 자동 적용
-      const [productName] = splitMappingKey(key)
-      const fallback = Object.entries(mappings).find(([k, v]) => {
-        if (!v.product_id) return false
-        const [pn] = splitMappingKey(k)
-        return pn === productName
-      })?.[1]
-      if (fallback) {
-        draft[key] = {
-          abbreviation: fallback.abbreviation || '',
-          loca: fallback.loca || '',
-          product_id: fallback.product_id,
-          product_code: fallback.product_code,
-          my_product_name: fallback.my_product_name,
-          // barcode/my_option_name은 옵션별로 다를 수 있어 비워둠 (자동매핑 버튼으로 보완)
-        }
+      const [productName, option] = splitMappingKey(key)
+      if (latestMaps[key]) {
+        draft[key] = latestMaps[key]
       } else {
-        draft[key] = { abbreviation: '', loca: '' }
+        // 정확 키 미일치 시: 같은 주문서 상품명으로 이전에 수동 매핑된 항목 검색 → 상품 기본 정보 자동 적용
+        const fallback = Object.entries(latestMaps).find(([k, v]) => {
+          if (!v.product_id) return false
+          const [pn] = splitMappingKey(k)
+          return pn === productName || canonicalMallProductName(pn) === canonicalMallProductName(productName)
+        })?.[1]
+        if (fallback) {
+          draft[key] = {
+            abbreviation: fallback.abbreviation || '',
+            loca: fallback.loca || '',
+            product_id: fallback.product_id,
+            product_code: fallback.product_code,
+            my_product_name: fallback.my_product_name,
+          }
+        } else {
+          draft[key] = latestMaps[key] ?? { abbreviation: '', loca: '' }
+        }
+      }
+      if (!draft[key]?.barcode && myProducts.length > 0) {
+        draft[key] = fillMappingFromProducts(latestMaps, productName, option, myProducts, draft[key]?.abbreviation)
       }
     })
     setDraftMappings(draft)
+    setMappings(latestMaps)
     setMappingFilter('all')
     setMappingSearch('')
     setAutoMapResult(null)
@@ -819,19 +860,24 @@ export default function OrdersPage() {
     let skipped = 0
     const total = Object.keys(draftMappings).length
 
-    const normalize = (s: string) => s.toLowerCase().replace(/[\s,_\-]/g, '')
+    const normalize = (s: string) => canonicalMallProductName(s).toLowerCase().replace(/[\s,_\-\[\]]/g, '')
 
     const matchOption = matchOrderOption
 
     const matchProduct = (productName: string): MyProduct | undefined => {
-      const norm = normalize(productName)
-      return (
-        myProducts.find(p => normalize(p.name) === norm) ??
-        myProducts.find(p => p.abbr && normalize(p.abbr) === norm) ??
-        myProducts.find(p => normalize(p.name).includes(norm) && norm.length >= 4) ??
-        myProducts.find(p => norm.includes(normalize(p.name)) && normalize(p.name).length >= 4) ??
-        myProducts.find(p => p.abbr && norm.includes(normalize(p.abbr)) && normalize(p.abbr).length >= 2)
-      )
+      const names = [productName, canonicalMallProductName(productName)]
+      for (const raw of names) {
+        const norm = normalize(raw)
+        if (!norm) continue
+        const hit =
+          myProducts.find(p => normalize(p.name) === norm) ??
+          myProducts.find(p => p.abbr && normalize(p.abbr) === norm) ??
+          myProducts.find(p => normalize(p.name).includes(norm) && norm.length >= 4) ??
+          myProducts.find(p => norm.includes(normalize(p.name)) && normalize(p.name).length >= 4) ??
+          myProducts.find(p => p.abbr && norm.includes(normalize(p.abbr)) && normalize(p.abbr).length >= 2)
+        if (hit) return hit
+      }
+      return undefined
     }
 
     // 정형 규칙(matchOption)으로 옵션을 못 찾았을 때 쓰는 2차 보완 매칭.
@@ -977,13 +1023,18 @@ export default function OrdersPage() {
     // 저장 직전 한 번 더 바코드 자동 보완. 옵션이 하나인 상품은 그 바코드를 바로 쓴다.
     const finalDraft: MappingStore = { ...draftMappings }
     Object.entries(finalDraft).forEach(([key, m]) => {
-      if (m.barcode || !m.product_id) return
-      const [, option] = splitMappingKey(key)
-      const p = myProducts.find(pr => pr.id === m.product_id)
-      const bc = barcodeOfProduct(p, option, m.my_option_name)
-      if (!bc || !p) return
-      const opt = p.options.find(o => (o.barcode || '').trim() === bc)
-      finalDraft[key] = { ...m, my_option_name: opt?.name ?? m.my_option_name, barcode: bc }
+      const [productName, option] = splitMappingKey(key)
+      if (m.barcode) return
+      if (m.product_id) {
+        const p = myProducts.find(pr => pr.id === m.product_id)
+        const bc = barcodeOfProduct(p, option, m.my_option_name)
+        if (bc && p) {
+          const opt = p.options.find(o => (o.barcode || '').trim() === bc)
+          finalDraft[key] = { ...m, my_option_name: opt?.name ?? m.my_option_name, barcode: bc }
+          return
+        }
+      }
+      finalDraft[key] = fillMappingFromProducts({ ...loadMappings(), ...finalDraft }, productName, option, myProducts, m.abbreviation)
     })
 
     // ⚠️ draftMappings 는 매핑 모달을 열 때 대상 주문(오늘/선택분)의 키만 담고 있어
@@ -991,7 +1042,8 @@ export default function OrdersPage() {
     //    사라지는 심각한 버그가 있었음 → 항상 최신 전체 매핑에 병합 저장한다.
     const merged: MappingStore = { ...loadMappings(), ...finalDraft }
     saveMappings(merged)
-    setMappings(merged)
+    const savedMaps = loadMappings()
+    setMappings(savedMaps)
 
     // 매핑 저장 시 pm_shipped_orders_v1의 item.sku도 바코드로 업데이트
     // → 출고내역 탭에서 바코드가 즉시 반영되도록
@@ -999,9 +1051,10 @@ export default function OrdersPage() {
     const updatedShipped = shippedOrders.map(order => ({
       ...order,
       items: order.items.map(item => {
-        const mapping = lookupMapping(merged, item.product_name, item.option)
-        if (mapping?.barcode) {
-          return { ...item, sku: mapping.barcode }
+        const mapping = lookupMapping(savedMaps, item.product_name, item.option)
+        const bc = mapping?.barcode || resolveMappedBarcode(savedMaps, item, myProducts)
+        if (bc) {
+          return { ...item, sku: bc }
         }
         return item
       }),
@@ -1013,7 +1066,7 @@ export default function OrdersPage() {
     const nextOrders = orders.map(order => ({
       ...order,
       items: order.items.map(item => {
-        const bc = resolveMappedBarcode(merged, item)
+        const bc = resolveMappedBarcode(savedMaps, item, myProducts, String(order.extra_data?.['상품명관리용'] ?? ''))
         if (!bc || (item.sku || '').trim() === bc) return item
         return { ...item, sku: bc }
       }),
@@ -1170,10 +1223,12 @@ export default function OrdersPage() {
         <div style={{ overflow: 'hidden' }}>
           {item && (() => {
             const m = lookupMapping(mappings, item.product_name, item.option)
-            const fromProduct = m.product_id
-              ? barcodeOfProduct(myProducts.find(p => p.id === m.product_id), item.option ?? '', m.my_option_name)
-              : ''
-            const barcode = (m.barcode?.trim() || fromProduct || item.sku?.trim()) || '-'
+            const barcode = resolveMappedBarcode(
+              mappings,
+              item,
+              myProducts,
+              String(order.extra_data?.['상품명관리용'] ?? ''),
+            ) || '-'
             const abbr = m.abbreviation?.trim()
             return (
               <p data-pm-barcode="1" style={{ fontSize: '11px', fontFamily: 'monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', margin: 0 }}>

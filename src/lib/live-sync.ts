@@ -90,7 +90,41 @@ function mergeIncoming(key: string, payload: string): { stored: string; republis
     void idbSet(CS_KEY, { items: parseCsList(stored), tombstones: parseTombstones(readLocal(CS_TOMBSTONE_KEY)) }).catch(() => {})
     return { stored, republish }
   }
+  if (key === 'pm_product_mapping_v1') {
+    const stored = mergeMappingPayload(readLocal(key), payload)
+    return { stored, republish: stored !== payload }
+  }
   return { stored: payload, republish: false }
+}
+
+function parseMappingStore(raw: string | null): Record<string, { barcode?: string; abbreviation?: string; loca?: string; product_id?: string }> {
+  try {
+    const parsed = raw ? JSON.parse(raw) as unknown : {}
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, { barcode?: string; abbreviation?: string; loca?: string; product_id?: string }>
+      : {}
+  } catch { return {} }
+}
+
+/** 매핑은 키별로 합치고, 바코드가 있는 쪽을 남긴다. */
+function mergeMappingPayload(localRaw: string | null, remoteRaw: string): string {
+  const local = parseMappingStore(localRaw)
+  const remote = parseMappingStore(remoteRaw)
+  const out: Record<string, { barcode?: string; abbreviation?: string; loca?: string; product_id?: string }> = { ...local }
+  for (const [key, next] of Object.entries(remote)) {
+    if (!next || typeof next !== 'object') continue
+    const prev = out[key]
+    if (!prev) {
+      out[key] = next
+      continue
+    }
+    const prevBc = String(prev.barcode ?? '').trim()
+    const nextBc = String(next.barcode ?? '').trim()
+    if (nextBc) out[key] = { ...prev, ...next, barcode: nextBc }
+    else if (prevBc) out[key] = { ...next, ...prev, abbreviation: next.abbreviation || prev.abbreviation, loca: next.loca || prev.loca, barcode: prevBc }
+    else out[key] = { ...prev, ...next }
+  }
+  return JSON.stringify(out)
 }
 
 function applyRemote(key: string, payload: string, updatedAt: string) {

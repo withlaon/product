@@ -1373,7 +1373,7 @@ export default function OrderRegistrationPage() {
           const updated = { ...currentMappings }
           for (const [key, abbr] of Object.entries(autoMappingUpdates)) {
             const existing = currentMappings[key] ?? { abbreviation: '', loca: '' }
-            updated[key] = { ...existing, abbreviation: abbr }
+            updated[key] = { ...existing, abbreviation: abbr || existing.abbreviation }
           }
           saveMappings(updated)
         }
