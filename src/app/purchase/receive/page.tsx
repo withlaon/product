@@ -927,7 +927,8 @@ export default function ReceiveManagePage() {
           return
         }
         setForm(f => ({
-          order_date: dateVal || f.order_date,
+          // 입고일은 등록 창에서 고른 날짜를 유지한다. 파일을 고른 뒤에도 과거 입고일이 오늘로 바뀌지 않게 한다.
+          order_date: f.order_date || dateVal,
           supplier:   supplierVal || f.supplier,
           items:      parsedItems,
         }))
@@ -958,10 +959,14 @@ export default function ReceiveManagePage() {
       }))
     if (!items.length) return
     setSaving(true)
+    const receiveDay = form.order_date.slice(0, 10)
     const payload = {
-      order_date: form.order_date,
+      order_date: receiveDay,
       supplier: form.supplier || '직접입고', status: 'completed' as const,
-      ordered_at: new Date().toISOString(), received_at: new Date().toISOString(), items,
+      ordered_at: new Date().toISOString(),
+      // 목록은 received_at의 날짜로 묶는다. 지금 시각을 넣으면 과거 입고일이 오늘 목록으로 간다.
+      received_at: `${receiveDay}T12:00:00.000Z`,
+      items,
     }
     const { error } = await apiInsertPurchase(payload)
     if (error) {
@@ -970,6 +975,7 @@ export default function ReceiveManagePage() {
       return
     }
     await loadPurchases()
+    setDay(receiveDay)
     closeAddModal()
     setSaving(false)
   }
