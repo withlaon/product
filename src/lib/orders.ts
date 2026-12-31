@@ -270,6 +270,7 @@ export interface Order {
 
 /* ─── 주문 스토리지 ──────────────────────────────────────── */
 export const ORDERS_KEY = 'pm_orders_v1'
+export const ORDERS_DELETED_KEY = 'pm_orders_deleted_v1'
 
 /* 주문 전체 목록은 IndexedDB가 기준이고, localStorage에는 들어가는 만큼만 둔다.
    화면은 ordersMemory를 읽어 저장 한도와 상관없이 방금 올린 주문을 바로 보여 준다. */
@@ -277,6 +278,7 @@ let ordersMemory: Order[] | null = null
 let ordersReady = false
 let hydratePromise: Promise<void> | null = null
 let ordersChain: Promise<void> = Promise.resolve()
+let deletedMemory: Set<string> | null = null
 
 function readLocalOrders(): Order[] {
   if (typeof window === 'undefined') return []
@@ -289,28 +291,79 @@ function readLocalOrders(): Order[] {
 export function loadOrders(): Order[] {
   try {
     const list = ordersMemory ?? readLocalOrders()
-    const next = readWithLegacyRename(ORDERS_KEY, list)
+    const next = readWithLegacyRename(ORDERS_KEY, list).filter(o => !deletedSet().has(o.id))
     if (ordersMemory && next !== list) ordersMemory = next
     return next
   } catch { return [] }
+}
+
+function readLocalDeleted(): string[] {
+  if (typeof window === 'undefined') return []
+  try {
+    const raw = localStorage.getItem(ORDERS_DELETED_KEY)
+    const parsed = raw ? JSON.parse(raw) as unknown : []
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string' && !!id) : []
+  } catch { return [] }
+}
+
+function deletedSet(): Set<string> {
+  if (!deletedMemory) deletedMemory = new Set(readLocalDeleted())
+  return deletedMemory
+}
+
+function orderStamp(o: Order): string {
+  return String(o.uploaded_at || o.order_date || '')
+}
+
+function stableOrdersJson(list: Order[]): string {
+  return JSON.stringify([...list].sort((a, b) => a.id.localeCompare(b.id)))
+}
+
+/** 여러 저장소의 주문을 id 기준으로 합친다. 삭제된 id는 다시 살리지 않는다. */
+export function mergeOrderRecords(lists: Array<Order[] | null | undefined>, deleted = deletedSet()): Order[] {
+  const byId = new Map<string, Order>()
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue
+    for (const o of list) {
+      if (!o?.id || deleted.has(o.id)) continue
+      const prev = byId.get(o.id)
+      if (!prev || orderStamp(o) >= orderStamp(prev)) byId.set(o.id, o)
+    }
+  }
+  return [...byId.values()]
+}
+
+async function persistDeleted(ids: Set<string>) {
+  deletedMemory = ids
+  const list = [...ids].sort()
+  try { localStorage.setItem(ORDERS_DELETED_KEY, JSON.stringify(list)) } catch { /* 삭제 목록은 IndexedDB에 둔다 */ }
+  try { await idbSet(ORDERS_DELETED_KEY, list) } catch { /* ignore */ }
+  scheduleLivePush(ORDERS_DELETED_KEY, JSON.stringify(list))
 }
 
 async function hydrateOrdersFromIdb(): Promise<void> {
   if (typeof window === 'undefined') return
   evacuateOrderRegRawSync()
   let fromIdb: Order[] | undefined
+  let deletedIdb: string[] | undefined
   try { fromIdb = await idbGet<Order[]>(ORDERS_KEY) } catch { fromIdb = undefined }
-  if (ordersReady && ordersMemory) return
+  try { deletedIdb = await idbGet<string[]>(ORDERS_DELETED_KEY) } catch { deletedIdb = undefined }
+  const deleted = deletedSet()
+  for (const id of deletedIdb ?? []) if (id) deleted.add(id)
+  deletedMemory = deleted
   const local = readLocalOrders()
-  const byId = new Map<string, Order>()
-  for (const o of fromIdb ?? []) byId.set(o.id, o)
-  for (const o of local) if (!byId.has(o.id)) byId.set(o.id, o)
-  if (ordersMemory) for (const o of ordersMemory) byId.set(o.id, o)
-  ordersMemory = [...byId.values()]
+  // 이미 메모리에 목록이 있어도 IndexedDB·localStorage와 합친다. 짧은 목록이 전체 주문을 덮지 않게 한다.
+  ordersMemory = mergeOrderRecords([fromIdb, local, ordersMemory], deleted)
   ordersReady = true
   if ((fromIdb?.length ?? 0) !== ordersMemory.length) {
     try { await idbSet(ORDERS_KEY, ordersMemory) } catch { /* 로컬만으로도 동작 */ }
   }
+  if ((deletedIdb?.length ?? 0) !== deleted.size) {
+    try { await idbSet(ORDERS_DELETED_KEY, [...deleted]) } catch { /* ignore */ }
+  }
+  // 이 브라우저에 남아 있는 전체 목록을 서버에 다시 올려, 짧은 원격본이 공유 목록을 비우지 않게 한다.
+  if (deleted.size > 0) scheduleLivePush(ORDERS_DELETED_KEY, JSON.stringify([...deleted].sort()))
+  if (ordersMemory.length > 0) scheduleLivePush(ORDERS_KEY, JSON.stringify(ordersMemory))
 }
 
 /** 업로드·조회 전에 호출. IndexedDB에 있는 전체 주문을 메모리로 올린다. */
@@ -323,21 +376,36 @@ export function ensureOrdersHydrated(): Promise<void> {
 if (typeof window !== 'undefined') {
   void ensureOrdersHydrated()
   window.addEventListener('storage', (e: StorageEvent) => {
-    if (e.key !== ORDERS_KEY) return
-    if (e.newValue) {
-      try {
-        ordersMemory = JSON.parse(e.newValue) as Order[]
-        ordersReady = true
-        void idbSet(ORDERS_KEY, ordersMemory)
-        try { window.dispatchEvent(new CustomEvent('pm_orders_updated')) } catch { /* ignore */ }
-        return
-      } catch { /* 아래 IndexedDB 경로 */ }
+    if (e.key === ORDERS_DELETED_KEY && e.newValue) {
+      void (async () => {
+        await ensureOrdersHydrated()
+        try {
+          const ids = JSON.parse(e.newValue as string) as unknown
+          if (Array.isArray(ids)) {
+            const deleted = deletedSet()
+            for (const id of ids) if (typeof id === 'string' && id) deleted.add(id)
+            ordersMemory = (ordersMemory ?? readLocalOrders()).filter(o => !deleted.has(o.id))
+            ordersReady = true
+            try { window.dispatchEvent(new CustomEvent('pm_orders_updated')) } catch { /* ignore */ }
+          }
+        } catch { /* ignore */ }
+      })()
+      return
     }
+    if (e.key !== ORDERS_KEY) return
     void (async () => {
-      const fromIdb = await idbGet<Order[]>(ORDERS_KEY)
-      if (!fromIdb || !fromIdb.length) return
-      ordersMemory = fromIdb
+      await ensureOrdersHydrated()
+      let incoming: Order[] = []
+      if (e.newValue) {
+        try { incoming = JSON.parse(e.newValue) as Order[] } catch { incoming = [] }
+      }
+      if (!Array.isArray(incoming)) incoming = []
+      let fromIdb: Order[] | undefined
+      try { fromIdb = await idbGet<Order[]>(ORDERS_KEY) } catch { fromIdb = undefined }
+      // 다른 탭의 localStorage가 일부만 담고 있어도, 이미 가진 주문을 버리지 않는다.
+      ordersMemory = mergeOrderRecords([fromIdb, ordersMemory, readLocalOrders(), incoming])
       ordersReady = true
+      void idbSet(ORDERS_KEY, ordersMemory)
       try { window.dispatchEvent(new CustomEvent('pm_orders_updated')) } catch { /* ignore */ }
     })()
   })
@@ -361,14 +429,44 @@ if (typeof window !== 'undefined') {
       }
       return
     }
+    if (key === ORDERS_DELETED_KEY) {
+      void (async () => {
+        await ensureOrdersHydrated()
+        const payload = (e as CustomEvent<{ payload?: string }>).detail?.payload
+        let ids: string[] = []
+        try { ids = payload ? JSON.parse(payload) as string[] : readLocalDeleted() } catch { ids = readLocalDeleted() }
+        const deleted = deletedSet()
+        for (const id of ids) if (typeof id === 'string' && id) deleted.add(id)
+        void persistDeleted(deleted)
+        ordersMemory = mergeOrderRecords([ordersMemory, readLocalOrders()]).filter(o => !deleted.has(o.id))
+        ordersReady = true
+        void idbSet(ORDERS_KEY, ordersMemory)
+        try { window.dispatchEvent(new CustomEvent('pm_orders_updated')) } catch { /* ignore */ }
+      })()
+      return
+    }
     if (key !== ORDERS_KEY) return
-    try {
-      const raw = localStorage.getItem(ORDERS_KEY)
-      ordersMemory = raw ? (JSON.parse(raw) as Order[]) : []
+    void (async () => {
+      // IndexedDB 전체 목록을 읽기 전에 서버의 짧은 목록을 적용하면 주문관리가 비워진다.
+      await ensureOrdersHydrated()
+      const payload = (e as CustomEvent<{ payload?: string }>).detail?.payload
+      let incoming: Order[] = []
+      try { incoming = payload ? JSON.parse(payload) as Order[] : readLocalOrders() } catch { incoming = readLocalOrders() }
+      if (!Array.isArray(incoming)) incoming = []
+      let fromIdb: Order[] | undefined
+      try { fromIdb = await idbGet<Order[]>(ORDERS_KEY) } catch { fromIdb = undefined }
+      // 서버에서 온 짧은 목록으로 이 브라우저의 전체 주문을 덮지 않는다.
+      ordersMemory = mergeOrderRecords([fromIdb, ordersMemory, readLocalOrders(), incoming])
       ordersReady = true
       void idbSet(ORDERS_KEY, ordersMemory)
-    } catch { /* ignore */ }
-    try { window.dispatchEvent(new CustomEvent('pm_orders_updated')) } catch { /* ignore */ }
+      writeLocalOrders(ORDERS_KEY, ordersMemory)
+      const mergedJson = JSON.stringify(ordersMemory)
+      // 배열 순서만 다른 같은 목록을 다시 올리면 동기화가 반복된다.
+      if (!payload || stableOrdersJson(ordersMemory) !== stableOrdersJson(incoming)) {
+        scheduleLivePush(ORDERS_KEY, mergedJson)
+      }
+      try { window.dispatchEvent(new CustomEvent('pm_orders_updated')) } catch { /* ignore */ }
+    })()
   })
 }
 
@@ -386,13 +484,21 @@ function mergeOrders(prev: Order[], updates: Order[]): Order[] {
 function enqueueOrders(mut: (prev: Order[]) => Order[]): Promise<boolean> {
   const job = ordersChain.then(async () => {
     await ensureOrdersHydrated()
-    const next = mut(ordersMemory ?? [])
+    const prev = ordersMemory ?? []
+    const deleted = deletedSet()
+    const mutated = mut(prev).filter(o => o?.id && !deleted.has(o.id))
+    const nextIds = new Set(mutated.map(o => o.id))
+    // 삭제 표시가 없는 주문이 빠지면 이전 목록에서 되살린다. 짧은 저장이 주문관리를 비우지 않게 한다.
+    const next = [...mutated]
+    for (const o of prev) {
+      if (!nextIds.has(o.id) && !deleted.has(o.id)) next.push(o)
+    }
     ordersMemory = next
     ordersReady = true
     let idbOk = false
     try { await idbSet(ORDERS_KEY, next); idbOk = true } catch { idbOk = false }
     const local = writeLocalOrders(ORDERS_KEY, next)
-    scheduleLivePush(ORDERS_KEY, JSON.stringify(next))
+    scheduleLivePush(ORDERS_KEY, stableOrdersJson(next))
     broadcastDashboardRefresh()
     try { window.dispatchEvent(new CustomEvent('pm_orders_updated')) } catch { /* ignore */ }
     if (!idbOk && local === 'fail' && typeof window !== 'undefined') {
@@ -404,24 +510,39 @@ function enqueueOrders(mut: (prev: Order[]) => Order[]): Promise<boolean> {
   return job
 }
 
-/** 주문서 업로드처럼 목록 전체를 교체할 때. 호출 전에 ensureOrdersHydrated() 로 기존 목록을 읽어야 한다. */
+/** 주문서 업로드처럼 목록을 반영할 때. 빠진 주문은 삭제 표시가 있을 때만 제거된다. */
 export function commitOrderList(next: Order[]): Promise<boolean> {
-  return enqueueOrders(() => next)
+  return enqueueOrders(prev => mergeOrderRecords([prev, next]))
 }
 
 /** 주문 저장소: id 기준 병합만. 삭제·큐 이동 등은 removeOrdersByIds. */
-export function upsertOrders(updates: Order[]) {
-  if (updates.length === 0) return
+export function upsertOrders(updates: Order[]): Promise<boolean> {
+  if (updates.length === 0) return Promise.resolve(true)
   if (ordersMemory) ordersMemory = mergeOrders(ordersMemory, updates)
-  void enqueueOrders(prev => mergeOrders(prev, updates))
+  return enqueueOrders(prev => mergeOrders(prev, updates))
 }
 
 /** 삭제 확인, 송장 큐 이동, 당일 재업로드 교체 등: 지정 id만 제거 */
-export function removeOrdersByIds(ids: string[]) {
-  if (ids.length === 0) return
+export function removeOrdersByIds(ids: string[]): Promise<boolean> {
+  if (ids.length === 0) return Promise.resolve(true)
   const idSet = new Set(ids)
+  const deleted = deletedSet()
+  for (const id of ids) if (id) deleted.add(id)
   if (ordersMemory) ordersMemory = ordersMemory.filter(o => !idSet.has(o.id))
-  void enqueueOrders(prev => prev.filter(o => !idSet.has(o.id)))
+  return persistDeleted(deleted).then(() => enqueueOrders(prev => prev.filter(o => !idSet.has(o.id))))
+}
+
+/** 주문관리에 해당 id가 모두 저장됐는지 확인한다. */
+export async function ordersIncludeIds(ids: string[]): Promise<boolean> {
+  await ensureOrdersHydrated()
+  const have = new Set(loadOrders().map(o => o.id))
+  return ids.every(id => have.has(id))
+}
+
+/** localStorage에 일부만 있어도 서버에는 메모리의 전체 주문 목록을 올린다. */
+export function ordersLivePayload(): string | null {
+  if (!ordersMemory) return null
+  return JSON.stringify(ordersMemory)
 }
 
 /** @deprecated 호환용: upsertOrders 와 동일 */

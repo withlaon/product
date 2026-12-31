@@ -10,7 +10,7 @@ import {
 } from 'lucide-react'
 import * as XLSX from 'xlsx'
 import {
-  loadOrders, saveOrders, removeOrdersByIds, loadMappings, saveMappings,
+  loadOrders, saveOrders, removeOrdersByIds, upsertOrders, loadMappings, saveMappings,
   saveSelectedForInvoice, STATUS_MAP, makeMappingKey, lookupMapping, splitMappingKey,
   upsertInvoiceQueue,
   loadShippedOrders, saveShippedOrders, ensureOrdersHydrated, cjRecipientName,
@@ -18,6 +18,7 @@ import {
   cjItemLabel, loadPickProducts,
 } from '@/lib/orders'
 import type { Order, MappingStore, PickProduct } from '@/lib/orders'
+import { idbGet } from '@/lib/local-quota'
 
 /* ─── 내 상품 타입 (상품관리에서 로드) ─────────────────── */
 interface MyProductOption {
@@ -342,6 +343,51 @@ function loadAllOrders(): Order[] {
   return [...mainOrders, ...perMallOnly]
 }
 
+const DAY_MALLS = ['marketplus', 'tossshopping', 'gsshop', 'jasondeal', 'always', 'ohouse', 'direct']
+
+/** localStorage에서 빠진 오늘 주문서도 IndexedDB에서 읽어 주문관리 목록에 합친다. */
+async function loadTodayOrdersFromDayStores(): Promise<Order[]> {
+  const today = getToday()
+  const byId: Record<string, Order> = {}
+  for (const o of loadOrdersFromPerMallStorage(today)) byId[o.id] = o
+  await Promise.all(DAY_MALLS.map(async mall => {
+    const day = await idbGet<{ mall?: string; date?: string; orders?: Array<Partial<Order> & { extra_data?: Record<string, unknown> }>; uploaded_at?: string }>(`order_reg_v1_${mall}_${today}`)
+    if (!day?.orders?.length) return
+    const mallLabel = mallIdToLabel(day.mall || mall)
+    for (const o of day.orders) {
+      const id = String(o.id ?? '')
+      if (!id || byId[id]) continue
+      const importSrc = String(o.extra_data?.import_source ?? '')
+      const channel = importSrc === 'marketplus'
+        ? (mpToChannel(String(o.extra_data?.['매출경로'] ?? '').trim()) || mallLabel)
+        : mallLabel
+      byId[id] = {
+        id,
+        order_date: today,
+        order_number: o.order_number ?? '',
+        channel,
+        customer_name: o.customer_name ?? '-',
+        customer_phone: o.customer_phone ?? '',
+        shipping_address: o.shipping_address ?? '',
+        items: Array.isArray(o.items) ? o.items : [],
+        total_amount: Number(o.total_amount ?? 0),
+        status: o.status ?? 'pending',
+        memo: o.memo ?? '',
+        uploaded_at: day.uploaded_at ?? '',
+        extra_data: o.extra_data ?? {},
+      }
+    }
+  }))
+  return Object.values(byId)
+}
+
+async function absorbTodayDayOrders(): Promise<void> {
+  const dayOrders = await loadTodayOrdersFromDayStores()
+  const have = new Set(loadOrders().map(o => o.id))
+  const missing = dayOrders.filter(o => !have.has(o.id))
+  if (missing.length) await upsertOrders(missing)
+}
+
 function addDays(d: string, n: number) {
   const [y, m, day] = d.split('-').map(Number)
   const dt = new Date(y, m - 1, day + n)
@@ -537,17 +583,20 @@ export default function OrdersPage() {
   /* 새로고침 핸들러 – 명시적 함수로 분리하여 버튼에서 안정적으로 호출 */
   function handleRefresh() {
     setRefreshing(true)
-    const latest = loadAllOrders()
-    setOrders(latest)
-    setSelectedDate(getToday())
-    setTimeout(() => setRefreshing(false), 600)
+    void ensureOrdersHydrated().then(async () => {
+      await absorbTodayDayOrders()
+      setOrders(loadAllOrders())
+      setSelectedDate(getToday())
+      setTimeout(() => setRefreshing(false), 600)
+    })
   }
 
   useEffect(() => {
     setOrders(loadAllOrders())
     setMappings(loadMappings())
     let cancel = false
-    void ensureOrdersHydrated().then(() => {
+    void ensureOrdersHydrated().then(async () => {
+      await absorbTodayDayOrders()
       if (!cancel) setOrders(loadAllOrders())
     })
 
@@ -584,8 +633,11 @@ export default function OrdersPage() {
      pm_orders_updated: 주문서등록탭에서 업로드 완료 시 명시적 발생 */
   useEffect(() => {
     const reload = () => {
-      setOrders(loadAllOrders())
-      setSelectedDate(getToday())
+      void ensureOrdersHydrated().then(async () => {
+        await absorbTodayDayOrders()
+        setOrders(loadAllOrders())
+        setSelectedDate(getToday())
+      })
     }
     window.addEventListener('pm_dashboard_refresh', reload)
     window.addEventListener('pm_orders_updated', reload)
@@ -601,8 +653,11 @@ export default function OrdersPage() {
   useEffect(() => {
     const onVisible = () => {
       if (!document.hidden) {
-        setOrders(loadAllOrders())
-        setSelectedDate(getToday())
+        void ensureOrdersHydrated().then(async () => {
+          await absorbTodayDayOrders()
+          setOrders(loadAllOrders())
+          setSelectedDate(getToday())
+        })
       }
     }
     document.addEventListener('visibilitychange', onVisible)

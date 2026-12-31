@@ -9,7 +9,7 @@ import {
   CheckSquare, Square, Trash2, PackageCheck, PenLine,
 } from 'lucide-react'
 import {
-  loadOrders, upsertOrders, removeOrdersByIds, commitOrderList, ensureOrdersHydrated, toOrderDate,
+  loadOrders, upsertOrders, removeOrdersByIds, ensureOrdersHydrated, ordersIncludeIds, toOrderDate,
   loadMappings, saveMappings, makeMappingKey, mpToChannel, lookupMapping,
   autoMatchBarcode, loadCachedProductsForMatch, upsertMappingBarcode,
 } from '@/lib/orders'
@@ -761,7 +761,7 @@ function loadTodaySummary(today: string): { mall: string; label: string; count: 
 }
 
 /* ─── 오늘 데이터 전체 삭제 ─────────────────────────────── */
-function clearTodayData(today: string) {
+async function clearTodayData(today: string) {
   try {
     const keysToRemove: string[] = []
     for (let i = 0; i < localStorage.length; i++) {
@@ -771,14 +771,9 @@ function clearTodayData(today: string) {
       }
     }
     keysToRemove.forEach(k => localStorage.removeItem(k))
-    // pm_orders_v1에서 오늘 주문 제거
-    const raw = localStorage.getItem('pm_orders_v1')
-    if (raw) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const all: any[] = JSON.parse(raw)
-      const filtered = all.filter((o: { order_date?: string }) => o.order_date !== today)
-      localStorage.setItem('pm_orders_v1', JSON.stringify(filtered))
-    }
+    await ensureOrdersHydrated()
+    const todayIds = loadOrders().filter(o => o.order_date === today).map(o => o.id)
+    await removeOrdersByIds(todayIds)
   } catch { /* ignore */ }
 }
 
@@ -959,17 +954,48 @@ export default function OrderRegistrationPage() {
     removeOrdersByIds([...deletedIds])
   }
 
-  /* 주문확인 - 주문서등록 목록에서만 제거 (주문관리에는 유지) */
-  const handleOrderConfirm = () => {
+  /* 주문확인 - 주문관리에 저장된 뒤에만 주문서등록 목록에서 제거 */
+  const handleOrderConfirm = async () => {
     if (checkedIds.size === 0 || !selectedMall || !dayData) return
     if (!confirm(`선택된 ${checkedIds.size}건을 주문확인 처리하시겠습니까?\n주문서등록 목록에서 삭제되고 주문관리 탭에서 확인할 수 있습니다.`)) return
 
+    const mall = selectedMall
+    const mallLabel = MALLS.find(m => m.id === mall)?.label ?? mall
+    const confirmed = dayData.orders.filter(o => checkedIds.has(o.id))
+    const syncOrders: Order[] = confirmed.map(o => ({
+      id: o.id,
+      order_date: dayData.date || today,
+      order_number: o.order_number,
+      channel: mall === 'marketplus'
+        ? (mpToChannel(String(o.extra_data?.['매출경로'] ?? '').trim()) || mallLabel)
+        : mallLabel,
+      customer_name: o.customer_name,
+      customer_phone: o.customer_phone,
+      shipping_address: o.shipping_address,
+      items: o.items,
+      total_amount: o.total_amount,
+      status: o.status,
+      tracking_number: undefined,
+      carrier: undefined,
+      memo: o.memo,
+      uploaded_at: dayData.uploaded_at || new Date().toISOString(),
+      extra_data: { ...(o.extra_data ?? {}), __mall_id: mall },
+    }))
+
+    await ensureOrdersHydrated()
+    const saved = await upsertOrders(syncOrders)
+    const present = saved && await ordersIncludeIds(syncOrders.map(o => o.id))
+    if (!present) {
+      alert('주문관리에 저장하지 못해 주문확인을 완료하지 않았습니다.\n잠시 후 다시 주문확인해 주세요.')
+      return
+    }
+
     const remaining = dayData.orders.filter(o => !checkedIds.has(o.id))
     const newData: DayData = { ...dayData, orders: remaining }
-    saveDayData(newData)
+    await saveDayData(newData)
     setDayData(newData)
     setCheckedIds(new Set())
-    // pm_orders_v1은 그대로 유지 (주문관리 탭에 표시됨)
+    try { window.dispatchEvent(new CustomEvent('pm_orders_updated')) } catch { /* ignore */ }
   }
 
   const handleMallSelect = (mall: MallId) => {
@@ -1063,7 +1089,7 @@ export default function OrderRegistrationPage() {
   }, [directForm.productCode, directForm.productName, directForm.option, directMode, directCacheNonce, directServerProduct])
 
   /* ─── 직접등록 저장 ───────────────────────────────────── */
-  const handleDirectSave = () => {
+  const handleDirectSave = async () => {
     const filledCount = [directForm.productCode, directForm.option, directForm.productName]
       .filter(v => v.trim()).length
     if (filledCount < 2) {
@@ -1123,7 +1149,7 @@ export default function OrderRegistrationPage() {
     const updatedDay: DayData = existingDay
       ? { ...existingDay, orders: [...existingDay.orders, newRegOrder] }
       : { mall: 'direct', date: today, orders: [newRegOrder], uploaded_at: uploadedAt }
-    saveDayData(updatedDay)
+    await saveDayData(updatedDay)
 
     // pm_orders_v1 에 추가
     const syncOrder: Order = {
@@ -1141,7 +1167,13 @@ export default function OrderRegistrationPage() {
       uploaded_at:      uploadedAt,
       extra_data:       newRegOrder.extra_data,
     }
-    upsertOrders([syncOrder])
+    const saved = await upsertOrders([syncOrder])
+    const present = saved && await ordersIncludeIds([syncOrder.id])
+    if (!present) {
+      setDirectSaving(false)
+      setDirectMsg({ text: '주문관리에 저장하지 못했습니다. 다시 저장해 주세요.', ok: false })
+      return
+    }
 
     setDirectSaving(false)
     setDirectMsg({ text: '등록 완료! 주문관리로 이동합니다...', ok: true })
@@ -1417,31 +1449,34 @@ export default function OrderRegistrationPage() {
         // 같은 쇼핑몰(__mall_id)+오늘 날짜의 이전 업로드만 제거 (당일 재업로드 허용).
         // __mall_id가 없는 구버전 데이터는 import_source 라벨로 하위호환 판별.
         const legacyImportSrc = isMarketPlus ? 'marketplus' : mallLabel
-        const filtered = existingAll.filter(o => {
-          if (o.order_date !== today) return true
+        const replacedIds = existingAll.filter(o => {
+          if (o.order_date !== today) return false
           const mallId = o.extra_data?.['__mall_id']
           const isSameMall = mallId
             ? mallId === capturedMall
             : o.extra_data?.['import_source'] === legacyImportSrc
-          return !isSameMall
-        })
-        // 다른 쇼핑몰 데이터는 그대로 유지하고 새 주문만 추가
-        const finalOrders = [...filtered, ...syncOrders]
-        const pmWriteOk = await commitOrderList(finalOrders)
-        if (!pmWriteOk) {
+          return isSameMall
+        }).map(o => o.id)
+        // 같은 쇼핑몰의 이전 오늘 주문만 지우고, 다른 주문은 합쳐서 남긴다.
+        if (replacedIds.length) await removeOrdersByIds(replacedIds)
+        const pmWriteOk = await upsertOrders(syncOrders)
+        const pmPresent = pmWriteOk && await ordersIncludeIds(syncOrders.map(o => o.id))
+        if (!pmPresent) {
           alert(
             `주문관리 동기화 실패!\n\n${mallLabel} 주문을 이 브라우저에 저장하지 못했습니다.\n` +
             '브라우저 설정에서 사이트 데이터를 정리한 뒤 같은 파일을 다시 올려주세요.'
           )
         }
 
-        // commitOrderList 가 주문관리·대시보드 갱신 이벤트를 이미 보낸다.
+        try { window.dispatchEvent(new CustomEvent('pm_orders_updated')) } catch { /* ignore */ }
         setTodaySummary(loadTodaySummary(today))
 
-        const totalInStore = finalOrders.length
+        const totalInStore = loadOrders().length
         setImportMsg({
-          text: `${syncOrders.length}건 등록 완료${isMarketPlus ? ` (매핑 ${Object.keys(autoMappingUpdates).length}건 자동 업데이트)` : ''} · 주문관리 전체 ${totalInStore}건${tossFallbackNote}`,
-          ok: true,
+          text: pmPresent
+            ? `${syncOrders.length}건 등록 완료${isMarketPlus ? ` (매핑 ${Object.keys(autoMappingUpdates).length}건 자동 업데이트)` : ''} · 주문관리 전체 ${totalInStore}건${tossFallbackNote}`
+            : `${syncOrders.length}건을 주문서등록에 저장했지만 주문관리에는 반영하지 못했습니다. 주문확인을 다시 진행해 주세요.`,
+          ok: pmPresent,
         })
         if (tossFallbackNote) {
           alert(`토스쇼핑 업로드 완료 (주의)\n\n${syncOrders.length}건 등록됨.${tossFallbackNote}`)
@@ -1528,11 +1563,12 @@ export default function OrderRegistrationPage() {
           <button
             onClick={() => {
               if (!confirm('오늘 등록한 모든 주문 데이터를 삭제할까요?')) return
-              clearTodayData(today)
-              setDayData(null)
-              setTodaySummary([])
-              setImportMsg(null)
-              try { window.dispatchEvent(new CustomEvent('pm_orders_updated')) } catch { /* ignore */ }
+              void clearTodayData(today).then(() => {
+                setDayData(null)
+                setTodaySummary([])
+                setImportMsg(null)
+                try { window.dispatchEvent(new CustomEvent('pm_orders_updated')) } catch { /* ignore */ }
+              })
             }}
             style={{ width: '100%', padding: '7px 10px', borderRadius: 8, border: '1px solid #fecaca', background: '#fff5f5', color: '#dc2626', fontSize: '10px', fontWeight: 700, cursor: 'pointer', marginTop: 4 }}
           >

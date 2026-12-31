@@ -17,6 +17,53 @@ const HEADERS: Record<string, string> = {
 
 type LiveDoc = { payload: string; updated_at: string }
 type LiveMap = Record<string, LiveDoc>
+type OrderLike = { id?: unknown }
+
+const ORDERS_KEY = 'pm_orders_v1'
+const ORDERS_DELETED_KEY = 'pm_orders_deleted_v1'
+
+function parseJson(payload: string | undefined): unknown {
+  if (!payload) return null
+  try { return JSON.parse(payload) } catch { return null }
+}
+
+function parseOrderList(payload: string | undefined): OrderLike[] {
+  const parsed = parseJson(payload)
+  if (!Array.isArray(parsed)) return []
+  return parsed.filter((o): o is OrderLike => !!o && typeof o === 'object' && typeof (o as OrderLike).id === 'string' && !!(o as OrderLike).id)
+}
+
+function parseDeletedIds(payload: string | undefined): string[] {
+  const parsed = parseJson(payload)
+  if (!Array.isArray(parsed)) return []
+  return parsed.filter((id): id is string => typeof id === 'string' && !!id)
+}
+
+function mergeOrdersPayload(existing: string | undefined, incoming: string, deletedIds: Set<string>): string {
+  const byId = new Map<string, OrderLike>()
+  for (const o of parseOrderList(existing)) {
+    const id = String(o.id)
+    if (!deletedIds.has(id)) byId.set(id, o)
+  }
+  for (const o of parseOrderList(incoming)) {
+    const id = String(o.id)
+    if (!deletedIds.has(id)) byId.set(id, o)
+  }
+  return JSON.stringify([...byId.values()].sort((a, b) => String(a.id).localeCompare(String(b.id))))
+}
+
+function mergeDeletedPayload(existing: string | undefined, incoming: string): string {
+  const ids = new Set<string>([...parseDeletedIds(existing), ...parseDeletedIds(incoming)])
+  return JSON.stringify([...ids].sort())
+}
+
+function dropDeletedOrders(payload: string | undefined, deletedIds: Set<string>): string {
+  return JSON.stringify(
+    parseOrderList(payload)
+      .filter(o => !deletedIds.has(String(o.id)))
+      .sort((a, b) => String(a.id).localeCompare(String(b.id))),
+  )
+}
 
 async function sb(path: string, init: RequestInit = {}) {
   return fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
@@ -87,9 +134,28 @@ export async function PUT(req: NextRequest) {
     }
     const items = await readMap()
     const updated_at = new Date().toISOString()
-    items[key] = { payload: body.payload, updated_at }
+    // 주문 목록은 마지막 저장으로 덮지 않고 id 기준으로 합친다. 짧은 목록이 주문관리를 비우지 않게 한다.
+    if (key === ORDERS_DELETED_KEY) {
+      const mergedDeleted = mergeDeletedPayload(items[ORDERS_DELETED_KEY]?.payload, body.payload)
+      items[ORDERS_DELETED_KEY] = { payload: mergedDeleted, updated_at }
+      const deletedIds = new Set(parseDeletedIds(mergedDeleted))
+      if (items[ORDERS_KEY]?.payload) {
+        items[ORDERS_KEY] = {
+          payload: dropDeletedOrders(items[ORDERS_KEY].payload, deletedIds),
+          updated_at,
+        }
+      }
+    } else if (key === ORDERS_KEY) {
+      const deletedIds = new Set(parseDeletedIds(items[ORDERS_DELETED_KEY]?.payload))
+      items[ORDERS_KEY] = {
+        payload: mergeOrdersPayload(items[ORDERS_KEY]?.payload, body.payload, deletedIds),
+        updated_at,
+      }
+    } else {
+      items[key] = { payload: body.payload, updated_at }
+    }
     await writeMap(items)
-    return NextResponse.json({ ok: true, key, updated_at })
+    return NextResponse.json({ ok: true, key, updated_at, payload: items[key]?.payload ?? body.payload })
   } catch (e) {
     return NextResponse.json({ error: String(e) }, { status: 500 })
   }

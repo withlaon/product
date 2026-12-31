@@ -14,6 +14,7 @@ import {
 
 export const LIVE_KEYS = [
   'pm_orders_v1',
+  'pm_orders_deleted_v1',
   'pm_shipped_orders_v1',
   'pm_invoice_queue_v1',
   'pm_product_mapping_v1',
@@ -48,8 +49,12 @@ async function flush() {
         body: JSON.stringify({ key, payload }),
       })
       if (!res.ok) continue
-      const json = await res.json() as { updated_at?: string }
+      const json = await res.json() as { updated_at?: string; payload?: string }
       if (json.updated_at) appliedAt[key] = json.updated_at
+      // 서버가 주문 목록을 합친 뒤, 이 브라우저에 없던 주문도 바로 반영한다.
+      if (typeof json.payload === 'string' && json.payload !== payload) {
+        applyRemote(key, json.payload, json.updated_at ?? new Date().toISOString())
+      }
     } catch { /* 네트워크가 잠깐 끊겨도 로컬 저장은 유지 */ }
   }
 }
@@ -91,7 +96,8 @@ function mergeIncoming(key: string, payload: string): { stored: string; republis
 function applyRemote(key: string, payload: string, updatedAt: string) {
   const merged = mergeIncoming(key, payload)
   applying = true
-  const wrote = writeLocal(key, merged.stored)
+  // 주문 목록은 여기서 localStorage를 짧은 원격본으로 바꾸지 않는다. 합친 전체 목록은 orders 저장소가 다시 쓴다.
+  const wrote = key === 'pm_orders_v1' ? true : writeLocal(key, merged.stored)
   if (wrote) appliedAt[key] = updatedAt
   applying = false
   if (merged.republish) scheduleLivePush(key, merged.stored)
@@ -130,7 +136,11 @@ export function installLiveSync() {
   const orig = localStorage.setItem.bind(localStorage)
   localStorage.setItem = (key: string, value: string) => {
     orig(key, value)
-    if (!applying && WATCH.has(key)) scheduleLivePush(key, value)
+    if (!applying && WATCH.has(key)) {
+      // 주문 전체 목록은 orders 저장소가 직접 올린다. localStorage 일부본을 서버에 올리면 다른 주문이 사라진다.
+      if (key === 'pm_orders_v1') return
+      scheduleLivePush(key, value)
+    }
   }
   void pull()
   window.setInterval(() => { void pull() }, 4000)
