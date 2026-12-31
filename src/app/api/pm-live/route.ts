@@ -180,35 +180,40 @@ export async function PUT(req: NextRequest) {
     if (!key || typeof body.payload !== 'string') {
       return NextResponse.json({ error: 'key and payload required' }, { status: 400 })
     }
-    const items = await readMap()
     const updated_at = new Date().toISOString()
-    // 주문 목록은 마지막 저장으로 덮지 않고 id 기준으로 합친다. 짧은 목록이 주문관리를 비우지 않게 한다.
-    if (key === ORDERS_DELETED_KEY) {
-      const mergedDeleted = mergeDeletedPayload(items[ORDERS_DELETED_KEY]?.payload, body.payload)
-      items[ORDERS_DELETED_KEY] = { payload: mergedDeleted, updated_at }
-      const deletedIds = new Set(parseDeletedIds(mergedDeleted))
-      if (items[ORDERS_KEY]?.payload) {
-        items[ORDERS_KEY] = {
-          payload: dropDeletedOrders(items[ORDERS_KEY].payload, deletedIds),
-          updated_at,
+    let storedPayload = body.payload
+    // 저장 직전에 다시 읽어, 다른 키의 최신 매핑·주문을 이전 스냅샷으로 되돌리지 않는다.
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const items = await readMap()
+      if (key === ORDERS_DELETED_KEY) {
+        const mergedDeleted = mergeDeletedPayload(items[ORDERS_DELETED_KEY]?.payload, body.payload)
+        items[ORDERS_DELETED_KEY] = { payload: mergedDeleted, updated_at }
+        const deletedIds = new Set(parseDeletedIds(mergedDeleted))
+        if (items[ORDERS_KEY]?.payload) {
+          items[ORDERS_KEY] = {
+            payload: dropDeletedOrders(items[ORDERS_KEY].payload, deletedIds),
+            updated_at,
+          }
         }
+        storedPayload = mergedDeleted
+      } else if (key === ORDERS_KEY) {
+        const deletedIds = new Set(parseDeletedIds(items[ORDERS_DELETED_KEY]?.payload))
+        storedPayload = mergeOrdersPayload(items[ORDERS_KEY]?.payload, body.payload, deletedIds)
+        items[ORDERS_KEY] = { payload: storedPayload, updated_at }
+      } else if (key === MAPPING_KEY) {
+        storedPayload = mergeMappingPayload(items[MAPPING_KEY]?.payload, body.payload)
+        items[MAPPING_KEY] = { payload: storedPayload, updated_at }
+      } else {
+        items[key] = { payload: body.payload, updated_at }
+        storedPayload = body.payload
       }
-    } else if (key === ORDERS_KEY) {
-      const deletedIds = new Set(parseDeletedIds(items[ORDERS_DELETED_KEY]?.payload))
-      items[ORDERS_KEY] = {
-        payload: mergeOrdersPayload(items[ORDERS_KEY]?.payload, body.payload, deletedIds),
-        updated_at,
+      await writeMap(items)
+      const check = await readMap()
+      if (check[key]?.updated_at === updated_at && check[key]?.payload === storedPayload) {
+        return NextResponse.json({ ok: true, key, updated_at, payload: storedPayload })
       }
-    } else if (key === MAPPING_KEY) {
-      items[MAPPING_KEY] = {
-        payload: mergeMappingPayload(items[MAPPING_KEY]?.payload, body.payload),
-        updated_at,
-      }
-    } else {
-      items[key] = { payload: body.payload, updated_at }
     }
-    await writeMap(items)
-    return NextResponse.json({ ok: true, key, updated_at, payload: items[key]?.payload ?? body.payload })
+    return NextResponse.json({ error: 'live_write_conflict' }, { status: 409 })
   } catch (e) {
     return NextResponse.json({ error: String(e) }, { status: 500 })
   }
